@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -58,7 +59,7 @@ sys.dont_write_bytecode = True
 if str(HERE.parent / "src") not in sys.path:
     sys.path.insert(0, str(HERE.parent / "src"))
 
-from saakshi.fixture import Header, bits, describe_reserved_names, write_jsonl  # noqa: E402
+from saakshi.fixture import Header, bits, check_jsonl, describe_reserved_names, write_jsonl  # noqa: E402
 from saakshi.provenance import generator_for, host_record, today  # noqa: E402
 
 SCRIPT = "generators/r7_frame_of_date.py"
@@ -317,6 +318,8 @@ AT_TT_UNITS: dict[str, list[str]] = {
     "true_obliquity": ["radian"],
 }
 FRAME_SECTIONS = tuple(AT_TT_ROUTINES)
+#: ⛔ The band is written as given, so it is given as a plain ASCII decimal: no sign, no padding, no separator.
+_PLAIN_DECIMAL = re.compile(r"[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?")
 #: The obliquity file: the true obliquity, compared, beside its two terms.
 OBLIQUITY_SECTIONS = ("mean_obliquity", "nutation", "true_obliquity")
 OBLIQUITY_COMPARED = "true_obliquity"
@@ -333,7 +336,7 @@ def given_tt(path: Path, expected_sha256: str, grid: Sequence[float]) -> list[di
 
     ⛔ Refused unless: the digest is the one named; every row's decimals and patterns are the same numbers; its
     instants are the grid's, one row each, bit for bit; and no row hands its own TDB instant to the TT argument
-    (the parts ``(jd_tdb, +0.0)``).
+    (the parts ``(jd_tdb, ±0.0)``).
     """
     data = path.read_bytes()
     actual = hashlib.sha256(data).hexdigest()
@@ -353,7 +356,7 @@ def given_tt(path: Path, expected_sha256: str, grid: Sequence[float]) -> list[di
         for value, pattern in zip(parts, patterns):
             if not isinstance(value, float) or bits(value) != pattern:
                 raise Refusal(f"{where}: a TT part and its pattern are different numbers")
-        if patterns == [bits(jd), bits(0.0)]:
+        if patterns[0] == bits(jd) and value_of(patterns[1]) == 0.0:  # ⛔ +0.0 and -0.0 alike
             raise Refusal(f"{where}: the TT parts are the TDB instant itself")
         if row["jd_tdb_bits"] in by_instant:
             raise Refusal(f"{where}: a second row for one instant")
@@ -434,10 +437,9 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
             raise Refusal(f"{path} exists; a record is never overwritten")
     if not args.obliquity_budget_row or args.obliquity_budget_row != args.obliquity_budget_row.strip():
         raise Refusal(f"the row id {args.obliquity_budget_row!r} is empty or padded")
-    try:
-        band = float(args.obliquity_band)
-    except ValueError:
-        raise Refusal(f"the band {args.obliquity_band!r} is not a number") from None
+    if not _PLAIN_DECIMAL.fullmatch(args.obliquity_band):
+        raise Refusal(f"the band {args.obliquity_band!r} is not a plain decimal number")
+    band = float(args.obliquity_band)
     if not band > 0.0 or band == float("inf"):
         raise Refusal(f"the band {args.obliquity_band!r} is not a positive finite number")
     for text, what in ((args.instants_produced_by, "--instants-produced-by"),
@@ -517,8 +519,6 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
         summary={"rows_by_section": {s: len(instants) for s in FRAME_SECTIONS}, "instants": len(instants)},
         notes=[*notes, "⛔ reference_only, with no band and no budget row."],
     )
-    written[FRAME_AT_TT_PATH] = write_jsonl(args.out / FRAME_AT_TT_PATH, frame, frame_rows,
-                                            declared_sections=list(FRAME_SECTIONS))
     obliquity_rows = at_tt_rows(instants, answers, sections=OBLIQUITY_SECTIONS, unit_on=OBLIQUITY_COMPARED)
     classification: dict[str, dict[str, Any]] = {s: {"class": "reference_only"} for s in OBLIQUITY_SECTIONS}
     classification[OBLIQUITY_COMPARED] = {"class": "tolerance", "band": args.obliquity_band,
@@ -539,8 +539,14 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
         summary={"rows_by_section": {s: len(instants) for s in OBLIQUITY_SECTIONS}, "instants": len(instants)},
         notes=[*notes, "⚠ The band and the row are the consumer's, declared as given; ⛔ neither is a measurement."],
     )
-    written[OBLIQUITY_AT_TT_PATH] = write_jsonl(args.out / OBLIQUITY_AT_TT_PATH, obliquity, obliquity_rows,
-                                                declared_sections=list(OBLIQUITY_SECTIONS))
+    pair = ((FRAME_AT_TT_PATH, frame, frame_rows, FRAME_SECTIONS),
+            (OBLIQUITY_AT_TT_PATH, obliquity, obliquity_rows, OBLIQUITY_SECTIONS))
+    # ⛔ The two files are one run's: both are held to the contract before either is written, so a refusal never
+    #    leaves one of the pair alone on disk.
+    for path, header, rows, sections in pair:
+        check_jsonl(args.out / path, header, rows, declared_sections=list(sections))
+    for path, header, rows, sections in pair:
+        written[path] = write_jsonl(args.out / path, header, rows, declared_sections=list(sections))
     for path, count in written.items():
         print(f"wrote {count} rows -> {args.out / path} (sha256 {sha256_file(args.out / path)[:16]}...)")
     return 0

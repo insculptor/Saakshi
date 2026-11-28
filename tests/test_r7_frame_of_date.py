@@ -220,6 +220,7 @@ def _row(jd, parts=None, patterns=None, **over):
     ([_row(jd) for jd in GRID[:2]], GRID, "not the grid's"),
     ([_row(jd) for jd in GRID] + [_row(GRID[0])], GRID, "a second row"),
     ([_row(GRID[0], parts=[GRID[0], 0.0]), *(_row(jd) for jd in GRID[1:])], GRID, "the TDB instant itself"),
+    ([_row(GRID[0], parts=[GRID[0], -0.0]), *(_row(jd) for jd in GRID[1:])], GRID, "the TDB instant itself"),
     ([_row(GRID[0], parts=[GRID[0]]), *(_row(jd) for jd in GRID[1:])], GRID, "not two TT parts"),
     ([_row(GRID[0], patterns=[bits(GRID[0]), bits(2e-9)]), *(_row(jd) for jd in GRID[1:])], GRID, "different numbers"),
     ([_row(GRID[0], jd_tdb_bits=bits(GRID[1])), *(_row(jd) for jd in GRID[1:])], GRID, "different numbers"),
@@ -275,6 +276,9 @@ def test_the_at_tt_rows_are_lists_and_only_the_compared_section_carries_its_unit
     answer = dict(zip(r7.AT_TT_FIELDS, _at_tt_answer(*instant["tt_parts_bits"]).split()[1:]))
     frame = {r["section"]: r for r in r7.at_tt_rows([instant], [answer], sections=r7.FRAME_SECTIONS)}
     assert [len(frame[s]["value"]) for s in r7.FRAME_SECTIONS] == [1, 2, 9, 1]
+    # ⭐ Each field to its own place: distinct values tell a swapped or borrowed field apart.
+    assert frame["mean_obliquity"]["value"] == [0.409]
+    assert frame["nutation"]["value"] == [3e-5, -4e-5]  # in longitude, then in obliquity
     assert frame["bias_precession_nutation"]["value"] == [0.0, 1.0, 2.0, 10.0, 11.0, 12.0, 20.0, 21.0, 22.0]
     assert frame["true_obliquity"]["value_bits"] == [bits(0.409 + -4e-5)] and "unit" not in frame["true_obliquity"]
     assert all(r["tt_parts_bits"] == instant["tt_parts_bits"] for r in frame.values())
@@ -364,11 +368,14 @@ def test_one_run_writes_the_frame_and_the_obliquity_at_the_tt_handed(at_tt_input
 
 
 @pytest.mark.parametrize("over, match", [
-    ({"--obliquity-band": "x"}, "not a number"),
+    ({"--obliquity-band": "x"}, "not a plain decimal"),
+    ({"--obliquity-band": " 4.8e-08"}, "not a plain decimal"),
+    ({"--obliquity-band": "4_8e-08"}, "not a plain decimal"),
+    ({"--obliquity-band": "\u0664.\u0668e-08"}, "not a plain decimal"),
+    ({"--obliquity-band": "+4.8e-08"}, "not a plain decimal"),
     ({"--obliquity-band": "0"}, "positive finite"),
-    ({"--obliquity-band": "-0.5"}, "positive finite"),
-    ({"--obliquity-band": "inf"}, "positive finite"),
-    ({"--obliquity-band": "nan"}, "positive finite"),
+    ({"--obliquity-band": "0.0e5"}, "positive finite"),
+    ({"--obliquity-band": "9e999"}, "positive finite"),
     ({"--obliquity-budget-row": " a-row"}, "empty or padded"),
     ({"--instants-produced-by": ""}, "empty or padded"),
     ({"--instants-conversion": "a "}, "empty or padded"),
@@ -400,3 +407,14 @@ def test_the_real_at_tt_driver_at_the_librarys_own_tt_returns_the_first_drivers_
     again = r7.run_at_tt_driver(second, handed)
     for a, b in zip(answers, again):
         assert {f: a[f] for f in r7.AT_TT_FIELDS} == b
+
+
+def test_a_refusal_of_either_file_leaves_neither_on_disk(at_tt_inputs, tmp_path):
+    """⛔ One run's two files: the second's refusal must not leave the first alone (and every rerun refused)."""
+    from saakshi.fixture import FixtureContractError
+
+    argv, _ = at_tt_inputs
+    with pytest.raises(FixtureContractError, match="absolute path"):
+        r7.main(argv(**{"--obliquity-budget-row": "/rows/a-row"}))
+    assert not (tmp_path / "out" / r7.FRAME_AT_TT_PATH).exists()
+    assert not (tmp_path / "out" / r7.OBLIQUITY_AT_TT_PATH).exists()

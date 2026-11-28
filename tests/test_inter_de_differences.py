@@ -188,3 +188,12 @@ def test_a_record_is_never_overwritten(stamped, tmp_path):
     _run(tmp_path, grid, digest)
     with pytest.raises(d.Refusal, match="never overwritten"):
         _run(tmp_path, grid, digest)
+
+
+def test_an_instant_where_no_body_asked_for_has_a_geocentric_position_is_refused(stamped, tmp_path):
+    """⭐ Coverage is over every instant of the grid, not only the instants the bodies asked for happen to reach."""
+    rows = [_row(jd, t, parts=_parts(jd), k=k) for k, jd in enumerate(JD) for t in (10, 301)]
+    rows.append(_row(2470000.5, 10, centre=0, parts=["de441_part_2"], k=3))  # this instant: barycentric only
+    grid, digest = _grid(tmp_path, rows=rows)
+    with pytest.raises(d.Refusal, match="carry neither difference"):
+        _run(tmp_path, grid, digest)

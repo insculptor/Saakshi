@@ -444,6 +444,10 @@ def test_a_file_asked_for_no_row_names_none_and_states_every_unit_and_body(stand
 def test_a_row_asked_for_is_named(stand_ins, tmp_path):
     out = _emit(tmp_path, "live", "--budget-row", "a-row")
     assert json.loads((out / g.VALUES_PATH).read_text().splitlines()[0])["budget_row"] == "a-row"
+    from saakshi.fixture import FixtureContractError
+
+    with pytest.raises(FixtureContractError, match="budget_row"):  # ⛔ an empty id names no row
+        _emit(tmp_path, "empty", "--budget-row", "")
 
 
 @pytest.mark.parametrize("command", ["05", "+5", "5a", "", "-1", "5 ", "٥", "@399"])

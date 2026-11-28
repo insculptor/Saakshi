@@ -271,6 +271,7 @@ def build_values_header(answered, *, version: str, instants: list[grid.Epoch], s
         row_schema={
             "section": "state_none | state_lt_s: the correction the row was answered under",
             "request_id": "the request that answered it, as listed in `request.queries`",
+            "target": "the body, as the integer the identifier sent spells",
             "target_command": "the body identifier sent, verbatim",
             "target_point": "body_centre: the point of the body the state names",
             "vec_corr": "the correction sent, verbatim",
