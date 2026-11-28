@@ -251,6 +251,7 @@ def test_a_unit_per_component_is_written_after_the_classification_and_held_on_ev
     ({"position": {"value": "km"}}, "non-empty list"),
     ({"position": {"value": ["au/day"]}}, "outside the units"),  # ⛔ the spelling a row schema uses is not a unit
     ({"position": {"value": ["kilometre"]}}, "outside the units"),
+    ({"position": {"value": [["km"]]}}, "outside the units"),  # ⛔ refused, not a crash
 ])
 def test_a_unit_map_that_cannot_be_applied_is_refused(units, match):
     with pytest.raises(FixtureContractError, match=match):
@@ -268,7 +269,9 @@ def test_a_unit_map_is_for_numeric_pins_only():
 @pytest.mark.parametrize("row, match", [
     ({"section": "position", "v": 1.0}, "absent from the row"),
     ({"section": "position", **patterned("value", [1.0, 2.0])}, "2 components where"),
+    ({"section": "position", **patterned("value", [1.0, 2.0, 3.0, 4.0])}, "4 components where"),
     ({"section": "position", **patterned("value", 1.0)}, "not a list of"),
+    ({"section": "position", "value": [1.0, "x", None]}, "not a number"),
 ])
 def test_a_row_that_disagrees_with_its_unit_map_is_refused(tmp_path, row, match):
     good = {"section": "position", **patterned("value", [1.0, 2.0, 3.0])}
@@ -983,3 +986,27 @@ def test_a_row_built_by_patterned_survives_the_writer(tmp_path):
     row = json.loads(path.read_text(encoding="utf-8").splitlines()[1])
     assert row["jd_ut_bits"] == bits(1.5)
     assert row["values_bits"] == [bits(2.5), bits(-0.0)]
+
+
+def test_every_stem_of_a_unit_map_is_held_not_only_the_first(tmp_path):
+    header = numeric(section_units={"position": {"value": ["km", "km", "km"], "rate": ["km"]}})
+    good = {"section": "position", **patterned("value", [1.0, 2.0, 3.0]), **patterned("rate", [1.0])}
+    assert check_jsonl(tmp_path / "s.jsonl", header, [good]).rows == 1
+    bad = {"section": "position", **patterned("value", [1.0, 2.0, 3.0]), **patterned("rate", [1.0, 2.0])}
+    with pytest.raises(FixtureContractError, match=r"row\[0\]\.rate' — 2 components"):
+        check_jsonl(tmp_path / "s.jsonl", header, [bad])
+
+
+@pytest.mark.parametrize("row_id", ["", "  ", " a-row", "a-row "])
+def test_a_budget_row_that_names_nothing_is_refused(row_id):
+    with pytest.raises(FixtureContractError, match="budget_row"):
+        validate_header(numeric(budget_row=row_id), where="t")
+
+
+def test_a_row_refused_mid_write_leaves_no_file(tmp_path):
+    """⛔ The header and the rows before the refused one would read as a whole record."""
+    path = tmp_path / "w.jsonl"
+    rows = [{"section": "position", **patterned("value", [1.0, 2.0, 3.0])}] * 2 + [{"section": "velocity"}]
+    with pytest.raises(FixtureContractError, match="no entry in `classification`"):
+        write_jsonl(path, numeric(section_units=UNITS), rows)
+    assert not path.exists()

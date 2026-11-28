@@ -504,6 +504,10 @@ def validate_header(
     for name in _FORBIDDEN[kind]:
         if getattr(header, name) is not None:
             _fail(where, kind, name, "forbidden for this kind; its presence is a load error")
+    row = header.budget_row
+    if row is not None and (not isinstance(row, str) or not row.strip() or row != row.strip()):
+        # ⛔ A row id that is empty or padded names no row, and reads as though one were named.
+        _fail(where, kind, "budget_row", "present but not a non-empty, unpadded string")
 
     if header.classification is not None:
         _validate_classification(header.classification, where=where, kind=kind)
@@ -630,7 +634,7 @@ def _validate_section_units(header: Header, *, where: str, kind: str) -> None:
         for stem, listed in stems.items():
             if isinstance(listed, (str, bytes)) or not isinstance(listed, Sequence) or not listed:
                 _fail(where, kind, f"{label}.{stem}", "not a non-empty list of units, one per component")
-            outside = sorted({str(u) for u in listed if u not in SECTION_UNIT_TOKENS})
+            outside = sorted({str(u) for u in listed if not isinstance(u, str) or u not in SECTION_UNIT_TOKENS})
             if outside:
                 _fail(where, kind, f"{label}.{stem}",
                       f"{outside} outside the units {sorted(SECTION_UNIT_TOKENS)}")
@@ -650,6 +654,9 @@ def _check_row_units(path: Path, header: Header, row: Mapping[str, Any], index: 
             count = len(value) if isinstance(value, list) else "not a list of"
             _fail(str(path), header.fixture_kind, label,
                   f"{count} components where `section_units` lists {len(listed)} units")
+        if not all(isinstance(component, float) for component in value):
+            # ⛔ A unit is claimed for each component, so each component is a number (a double).
+            _fail(str(path), header.fixture_kind, label, "a component that is not a number")
 
 
 def _validate_locus(locus: Any, *, where: str, kind: str) -> None:
@@ -1090,18 +1097,25 @@ def write_jsonl(
     ⭐ Its checks are :func:`check_jsonl`'s, shared rather than copied, so a dry run that
     passes them cannot be holding a different law from the write it predicts.
 
+    ⛔ A refusal (or any failure) once the file is open removes it: a truncated file is never left behind.
+
     Returns the number of rows written.
     """
     _check_before_rows(path, header, declared_sections=declared_sections, reserved=reserved)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(_header_line(header))
-        for row in rows:
-            _check_row(path, header, row, count, reserved)
-            fh.write(_row_line(row))
-            count += 1
+    try:
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(_header_line(header))
+            for row in rows:
+                _check_row(path, header, row, count, reserved)
+                fh.write(_row_line(row))
+                count += 1
+    except BaseException:
+        # ⛔ A row refused mid-write leaves no file: a header and the rows before it read as a whole record.
+        path.unlink(missing_ok=True)
+        raise
 
     if count == 0:
         path.unlink(missing_ok=True)
