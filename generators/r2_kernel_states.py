@@ -102,6 +102,7 @@ PAIRS: list[tuple[int, int, str]] = [
 ]
 
 SECONDS_PER_DAY = 86400.0
+J2000_JD = 2451545.0
 
 #: ⛔ **THIS FILE USED TO CALL THIS QUANTITY "ULP", AND THAT LABEL WAS WRONG.**
 #:
@@ -139,26 +140,69 @@ def _parent_map(spk: SPK) -> dict[int, int]:
     return {target: centre for (centre, target) in spk.pairs}
 
 
-def _shortest_interval(spk: SPK) -> tuple[float, float]:
-    """`(init, intlen)` of the segment with the shortest interval in the file.
+def _record_grid(spk: SPK) -> dict:
+    """The record grid of the segment with the shortest interval, ⭐ IN SECONDS past J2000 TDB.
 
     Record boundaries of the *shortest* segment are the densest, so they are where a
     boundary-selection error is most likely to be caught.
+
+    ⛔ **`load_array` answers in a Julian date and a length in days**, and every other epoch in
+    this grid is in seconds. An earlier version added the two as though they were seconds, so
+    its "boundaries" were a few million seconds past J2000 — about 28 days, at fractional record
+    indices — and not one row in the three record strata of the files it wrote lay on, beside or
+    midway between record boundaries. Nothing in those files could show it: they named the
+    stratum and not the grid it was drawn from. ⭐ So the answer is converted here, once; the grid
+    is written into the request block; and the segment is refused unless its records tile it
+    exactly, because a boundary that is not exact is not a boundary.
     """
-    best: tuple[float, float] | None = None
+    best: dict | None = None
     for segment in spk.segments:
-        init, intlen, _ = segment.load_array()
-        if best is None or float(intlen) < best[1]:
-            best = (float(init), float(intlen))
+        init_jd, intlen_days, coefficients = segment.load_array()
+        intlen = float(intlen_days) * SECONDS_PER_DAY
+        if best is None or intlen < best["interval_seconds"]:
+            best = {
+                "target": int(segment.target),
+                "centre": int(segment.center),
+                "init_et_seconds": (float(init_jd) - J2000_JD) * SECONDS_PER_DAY,
+                "interval_seconds": intlen,
+                "records": int(coefficients.shape[1]),
+                "start_second": float(segment.start_second),
+                "end_second": float(segment.end_second),
+            }
     assert best is not None
-    return best
+    if (
+        best["init_et_seconds"] != best["start_second"]
+        or best["init_et_seconds"] + best["records"] * best["interval_seconds"] != best["end_second"]
+    ):
+        raise SystemExit(
+            f"segment {best['target']} relative to {best['centre']}: {best['records']} records of "
+            f"{best['interval_seconds']} s from {best['init_et_seconds']} s do not tile "
+            f"{best['start_second']} .. {best['end_second']} s exactly; refusing to name boundaries"
+        )
+    return {key: best[key] for key in ("target", "centre", "init_et_seconds", "interval_seconds", "records")}
 
 
-def _epochs(spk: SPK) -> list[tuple[str, str, float]]:
+def _boundary_indices(records: int) -> tuple[int, ...]:
+    """Which record boundaries are sampled: the first two, the one after a quarter, the middle, the last.
+
+    ⭐ Derived from the segment's own record count, never written down. They were once the
+    literal `(1, 2, 6851, 13700, 27399)` — this rule over the 27 400 records of the shorter file
+    — and over a file nearly four times as long that literal would have sampled its first
+    27 % only. ⛔ Fewer than five distinct interior boundaries is refused, not shortened.
+    """
+    indices = (1, 2, records // 4 + 1, records // 2, records - 1)
+    if not all(a < b for a, b in zip(indices, indices[1:])):
+        raise SystemExit(
+            f"a segment of {records} records has no five distinct interior boundaries to sample"
+        )
+    return indices
+
+
+def _epochs(spk: SPK, grid: dict) -> list[tuple[str, str, float]]:
     """The stratified epoch set: `(epoch_id, stratum, et_seconds)`."""
     start = min(s.start_second for s in spk.segments)
     end = max(s.end_second for s in spk.segments)
-    init, intlen = _shortest_interval(spk)
+    init, intlen = grid["init_et_seconds"], grid["interval_seconds"]
 
     out: list[tuple[str, str, float]] = []
 
@@ -174,11 +218,11 @@ def _epochs(spk: SPK) -> list[tuple[str, str, float]]:
 
     add("j2000", "epoch_zero", 0.0)
 
-    # Record boundaries of the shortest-interval segment, and one ULP either side.
-    for k in (1, 2, 6851, 13700, 27399):
+    # Record boundaries of the shortest-interval segment, and one ULP either side. ⭐ Each is
+    # strictly inside the span by construction (`_record_grid` holds the tiling, and every
+    # index is interior), so none can drop out of the stratum unseen.
+    for k in _boundary_indices(grid["records"]):
         boundary = init + k * intlen
-        if not (start <= boundary <= end):
-            continue
         add(f"boundary_k{k}", "record_boundary", boundary)
         add(f"boundary_k{k}_minus_ulp", "record_boundary_adjacent", math.nextafter(boundary, -math.inf))
         add(f"boundary_k{k}_plus_ulp", "record_boundary_adjacent", math.nextafter(boundary, math.inf))
@@ -278,8 +322,13 @@ def main() -> int:
     sp.furnsh(str(args.kernel))
     spk = SPK.open(str(args.kernel))
     parents = _parent_map(spk)
-    epochs = _epochs(spk)
+    grid = _record_grid(spk)
+    epochs = _epochs(spk, grid)
     print(f"epochs: {len(epochs)}   pairs: {len(PAIRS)}")
+    print(
+        f"record grid: {grid['target']} relative to {grid['centre']}, {grid['records']} records of "
+        f"{grid['interval_seconds']} s; boundaries {_boundary_indices(grid['records'])}"
+    )
 
     rows: list[dict] = []
     worst_delta = 0.0
@@ -415,8 +464,24 @@ def main() -> int:
             "strata": sorted({stratum for _, stratum, _ in epochs}),
             "chain_shapes": sorted({shape for _, _, shape in PAIRS}),
             "pairs": [{"target": t, "centre": c, "chain_shape": s} for t, c, s in PAIRS],
+            # ⭐ The grid the three record strata are drawn from, so a reader can check that a
+            #    `boundary_k<k>` row lies at `init_et_seconds + k * interval_seconds` rather than
+            #    take the stratum's name for it.
+            "record_boundaries": {
+                "segment": {"target": grid["target"], "centre": grid["centre"]},
+                "init_et_seconds": grid["init_et_seconds"],
+                "interval_seconds": grid["interval_seconds"],
+                "records": grid["records"],
+                "indices": list(_boundary_indices(grid["records"])),
+                "rule": (
+                    "the segment with the shortest record interval; boundary k is at "
+                    "init_et_seconds + k * interval_seconds; indices 1, 2, records // 4 + 1, "
+                    "records // 2 and records - 1; each boundary with the adjacent double either "
+                    "side of it, and the record midpoint after it"
+                ),
+            },
             "regenerate": (
-                "generators/r2_kernel_states.py --kernel <de440s.bsp> --out <dir> "
+                f"generators/r2_kernel_states.py --kernel <{pin.dataset}> --out <dir> "
                 "— the seed and the pair list above fix the grid exactly"
             ),
         },
@@ -485,8 +550,8 @@ def main() -> int:
                     "the epoch is handed to the cross-check reader as an exact integral "
                     "Julian day plus a sub-day fraction. ⚠ Converting seconds to days in "
                     "one division instead produced a worst-case disagreement of 2.0e-5 km "
-                    "on this same grid — the recorder's own rounding, not a difference "
-                    "between the readers"
+                    "on the first grid this generator emitted — the recorder's own rounding, "
+                    "not a difference between the readers"
                 ),
                 "meaning": (
                     "two independent implementations reading the identical bytes. This is an "
