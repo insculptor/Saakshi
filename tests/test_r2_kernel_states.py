@@ -6,7 +6,8 @@ fractional record index. Nothing caught it: no test placed a single row. These d
 built here, where the answer is known, and then on the pinned kernels themselves wherever they are
 present.
 
-⚠ The generator imports the ephemeris libraries at the top, so this whole file needs them.
+⭐ The generator imports the ephemeris libraries where it calls them, so every test on built segments
+runs where continuous integration can see it; only the pinned-kernel tests need the libraries.
 """
 
 from __future__ import annotations
@@ -19,11 +20,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("numpy")
-pytest.importorskip("spiceypy")
-pytest.importorskip("jplephem")
-
-from saakshi.fixture import Generator  # noqa: E402
+from saakshi.fixture import Generator
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "r2_kernel_states.py"
@@ -168,6 +165,17 @@ def test_no_record_row_is_a_julian_date_read_as_seconds() -> None:
     assert all(abs(et - NARROW_START) < 110000 * DAY for et in ets)
 
 
+#: ⭐ The 24 spread epochs of the shorter file, as the generator wrote them before the record strata
+#: moved: the bit patterns of the committed file's `spread_00` .. `spread_23`. ⛔ Pinned, not
+#: recomputed: a check that re-ran the same seeded draw would agree with any change to its bounds.
+SPREAD_BITS = (
+    "c1e2307314f09c79 41d6a84520062bcc 41c52ef5bc947ac0 c1f0e3ed524fa081 c1ec14becde30fab 41f104429cc0f1f2 "
+    "c1e8f294b4c1971a c1ec9a7071f61608 41d6055bc03354c0 41c318da44d995c8 41c4e00a775eb750 c1d0a00b3b7d8c16 "
+    "41edc1cf80d64a88 c1f065acd778829e c1ccf399a014ede0 c1a1a3a729c57400 41f0aab14a1e4448 41e4582ff1263c22 "
+    "c1ec28a7177fc406 c1a7e23529a303a0 41f0cae0fced14f8 41e2dd22c3fb52da c1e79511c678f721 41d3ed789282954c"
+).split()
+
+
 def test_the_other_strata_are_unchanged() -> None:
     kernel = _Kernel(NARROW)
     epochs = _strata(gen._epochs(kernel, gen._record_grid(kernel)))
@@ -178,8 +186,9 @@ def test_the_other_strata_are_unchanged() -> None:
         ("span_end_minus_1s", NARROW_END - 1.0),
     ]
     assert epochs["epoch_zero"] == [("j2000", 0.0)]
-    assert len(epochs["stratified_spread"]) == 24
-    assert all(NARROW_START <= et <= NARROW_END for _, et in epochs["stratified_spread"])
+    assert [(epoch_id, gen.bits(et)) for epoch_id, et in epochs["stratified_spread"]] == [
+        (f"spread_{i:02d}", pattern) for i, pattern in enumerate(SPREAD_BITS)
+    ]
 
 
 # --- the pinned kernels, where present --------------------------------------------------------------------------
@@ -192,6 +201,7 @@ PINNED = [
 
 
 def _open(name: str):
+    pytest.importorskip("jplephem")
     path = KERNELS / name
     if not path.is_file():
         pytest.skip(f"{path} is not present")
@@ -218,6 +228,8 @@ def test_a_pinned_kernel_tiles_and_its_boundaries_span_it(name, start, end, reco
 
 def _run(monkeypatch, tmp_path, name: str) -> tuple[dict, list[dict]]:
     """The whole generator over a pinned kernel, under a stand-in identity (the tree may be dirty here)."""
+    for library in ("numpy", "spiceypy", "jplephem"):
+        pytest.importorskip(library)
     kernel = KERNELS / name
     if not kernel.is_file():
         pytest.skip(f"{kernel} is not present")

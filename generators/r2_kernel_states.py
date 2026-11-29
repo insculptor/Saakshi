@@ -38,12 +38,15 @@ import math
 import random
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import numpy as np  # noqa: E402
-import spiceypy as sp  # noqa: E402
-from jplephem.spk import SPK  # noqa: E402
+# ⭐ The ephemeris libraries are imported where they are called, not here, so the grid's own rules
+#    — where each epoch lies, and what is refused — are checkable where none is installed.
+if TYPE_CHECKING:
+    import numpy as np
+    from jplephem.spk import SPK
 
 from saakshi.fixture import (  # noqa: E402
     Header,
@@ -170,6 +173,9 @@ def _record_grid(spk: SPK) -> dict:
                 "end_second": float(segment.end_second),
             }
     assert best is not None
+    # ⚠ Fails closed: the reader's Julian date is converted back to seconds, which is exact for a
+    #   segment starting on a whole or half day (every pinned file) and may not be otherwise — and a
+    #   start that does not come back exactly is refused below, never placed a little off.
     if (
         best["init_et_seconds"] != best["start_second"]
         or best["init_et_seconds"] + best["records"] * best["interval_seconds"] != best["end_second"]
@@ -256,6 +262,8 @@ def _split_epoch(et: float) -> tuple[float, float]:
 
 
 def _leg(spk: SPK, centre: int, target: int, et: float) -> np.ndarray:
+    import numpy as np
+
     jd, jd_fraction = _split_epoch(et)
     position, velocity = spk[centre, target].compute_and_differentiate(jd, jd_fraction)
     return np.concatenate([position, velocity / SECONDS_PER_DAY])
@@ -281,6 +289,8 @@ def _state_via_jplephem(
     centre_chain = _chain_to_root(parents, centre)
     common = next(body for body in target_chain if body in centre_chain)
 
+    import numpy as np
+
     total = np.zeros(6)
     for body in target_chain[: target_chain.index(common)]:
         total += _leg(spk, parents[body], body, et)
@@ -298,6 +308,8 @@ def _state_via_root(
     ancestor is not the root it differs from the composition above by the cancellation of
     two barycentric vectors, and measuring that difference is the point.
     """
+    import numpy as np
+
     total = np.zeros(6)
     for body in _chain_to_root(parents, target)[:-1]:
         total += _leg(spk, parents[body], body, et)
@@ -311,6 +323,10 @@ def main() -> int:
     parser.add_argument("--kernel", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+
+    import numpy as np
+    import spiceypy as sp
+    from jplephem.spk import SPK
 
     generator = generator_for(Path(__file__))
 
