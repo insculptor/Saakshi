@@ -356,8 +356,10 @@ not something a recorder may resolve on its own.
 
 ⭐ `--from-cache --acquisition-record <record>` sends nothing. It reads the copy a live run
 kept, refuses it unless its digest, size and first line are the ones that run's record
-attests, writes **no** acquisition record, and cites the given one unchanged — with that run's
-date as the file's `acquired`, and `oracle.test_artifact.retrieval.kind` saying `cache_read`.
+attests, writes **no** new acquisition record, and cites the given one unchanged — with that
+run's date as the file's `acquired`, and `oracle.test_artifact.retrieval.kind` saying
+`cache_read`. The given record's own bytes are placed at the path the fixture cites, so the tree
+resolves; ⛔ a different file already there is refused.
 
 ## Running the tests
 

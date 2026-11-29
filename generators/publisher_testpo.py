@@ -37,13 +37,15 @@ Fortran, evaluates anything.
 requested again and an acquisition record of that request is written beside the fixture.
 `--from-cache` sends nothing: it reads the copy a live run kept, refuses it unless it is the
 exact bytes an earlier acquisition record names, and cites THAT record — unchanged, with its
-own date — instead of writing one. ⛔ A cache read is not an acquisition, so it never produces
-an acquisition record and never stamps today's date on the bytes.
+own date — instead of writing one, placing the record's own bytes at the path the fixture cites.
+⛔ A cache read is not an acquisition, so it never produces an acquisition record and never
+stamps today's date on the bytes.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import statistics
@@ -213,7 +215,11 @@ def read_kept_copy(cache: Path, record: Path) -> KeptCopy:
         return found[0]
 
     retrieval = only("retrieval")
-    if retrieval.get("url") != TESTPO_URL or retrieval.get("http_status") != 200:
+    if (
+        retrieval.get("url") != TESTPO_URL
+        or retrieval.get("final_url", TESTPO_URL) != TESTPO_URL
+        or retrieval.get("http_status") != 200
+    ):
         raise SystemExit(f"{record}: the retrieval it attests is not a 200 answer from {TESTPO_URL}")
     payload = cache.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
@@ -229,6 +235,17 @@ def read_kept_copy(cache: Path, record: Path) -> KeptCopy:
     acquired = retrieval.get("retrieved_on")
     if not isinstance(acquired, str) or not acquired.strip():
         raise SystemExit(f"{record}: the retrieval carries no date")
+    # ⭐ A live run dates its retrieval and its record on the same day, so the two must agree, and the
+    #   date must be one: the date written into the fixture is this one.
+    try:
+        valid = datetime.date.fromisoformat(acquired).isoformat() == acquired
+    except ValueError:
+        valid = False
+    if not valid or acquired != head.get("record_date"):
+        raise SystemExit(
+            f"{record}: the retrieval's date {acquired!r} is not an ISO date equal to the record's own "
+            f"{head.get('record_date')!r}"
+        )
     identification = only("identification_line").get("value")
     try:
         text = payload.decode("ascii")
@@ -245,6 +262,30 @@ def read_kept_copy(cache: Path, record: Path) -> KeptCopy:
         record_sha256=hashlib.sha256(record_bytes).hexdigest(),
         identification=first,
     )
+
+
+def place_cited_record(out: Path, record: Path, record_sha256: str) -> Path:
+    """Put the cited record's OWN bytes at the path the fixture cites, relative to `out`.
+
+    ⭐ A copy, not a new record: the fixture names the record by a path relative to its own root,
+    and a tree in which that path holds nothing is a citation nobody can follow. ⛔ A different file
+    already there is refused — the tree would cite one record and hold another — and so is a record
+    whose bytes are not the ones this run checked.
+    """
+    payload = record.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != record_sha256:
+        raise SystemExit(f"{record}: changed after it was checked")
+    placed = out / ACQUISITION_RECORD_PATH
+    if placed.exists():
+        if not placed.is_file() or hashlib.sha256(placed.read_bytes()).hexdigest() != record_sha256:
+            raise SystemExit(
+                f"{placed}: already holds something other than the record this run cites; refusing to "
+                "leave a tree that cites one record and holds another"
+            )
+        return placed
+    placed.parent.mkdir(parents=True, exist_ok=True)
+    placed.write_bytes(payload)
+    return placed
 
 
 def _write_acquisition_record(
@@ -451,12 +492,16 @@ def main() -> int:
             kept.payload, kept.sha256, kept.size_bytes, kept.acquired
         )
         record_sha = kept.record_sha256
+        placed = place_cited_record(Path(args.out), args.acquisition_record, record_sha)
         identification, parsed = _parse(payload.decode("ascii"))
         print(
             f"parsed {len(parsed)} published values from the kept copy (sha256 {artifact_sha[:16]}..., "
             f"retrieved {acquired}); no request sent"
         )
-        print(f"acquisition record cited, unchanged: {args.acquisition_record} (sha256 {record_sha[:16]}...)")
+        print(
+            f"acquisition record cited, unchanged: {args.acquisition_record} (sha256 {record_sha[:16]}...), "
+            f"its bytes at {placed}"
+        )
     else:
         retrieval = retrieve(TESTPO_URL, cache=args.cache / "testpo.440")
         kind = "live_request"
@@ -863,9 +908,9 @@ def main() -> int:
         notes=[
             # ⚠ Stated from the count, not assumed: a kernel of the publisher's whole span
             #   excludes no epoch, and the sentence that fits a shorter one would be false there.
-            "The publisher's set spans a wider interval than the kernel supplied here; "
+            "The publisher's set has epochs outside the span of the kernel supplied here; "
             "excluded epochs are counted, never dropped silently."
-            if excluded.get("epoch_outside_this_kernel_span")
+            if any(not (span_start_jd <= entry["jed_tdb"] <= span_end_jd) for entry in parsed)
             else "The kernel supplied here spans every epoch in the publisher's set; no value "
             "was excluded for its epoch.",
             "Nutation and libration values are excluded because a planetary-position "

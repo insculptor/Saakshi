@@ -15,7 +15,9 @@ from pathlib import Path
 
 import pytest
 
+from saakshi.acquisition import Retrieval
 from saakshi.fixture import Generator
+from saakshi.provenance import today
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "publisher_testpo.py"
@@ -39,6 +41,7 @@ def _record(payload: bytes, **change) -> list[dict]:
         "fixture_kind": "provenance_record",
         "reference": "instrument",
         "oracle": {"artifact_acquired": "testpo.440"},
+        "record_date": "2026-08-14",
     }
     retrieval = {
         "record": "row",
@@ -93,6 +96,8 @@ REFUSALS = {
     "a record of another artifact": ({"header": {"oracle": {"artifact_acquired": "testpo.441"}}}, "not an instrument's"),
     "a header that is not one": ({"header": {"record": "row"}}, "not an instrument's"),
     "another address": ({"retrieval": {"url": gen.TESTPO_URL + "x"}}, "not a 200 answer"),
+    "answered from another address": ({"retrieval": {"final_url": "https://example.invalid/testpo.440"}},
+                                      "not a 200 answer"),
     "another status": ({"retrieval": {"http_status": 304}}, "not a 200 answer"),
     "another digest": ({"retrieval": {"sha256": "0" * 64}}, "sha256"),
     "another size": ({"retrieval": {"size_bytes": len(COPY) + 1}}, "size_bytes"),
@@ -100,6 +105,12 @@ REFUSALS = {
     "another resource size": ({"retrieval": {"resource_bytes": 1}}, "resource_bytes"),
     "no date": ({"retrieval": {"retrieved_on": ""}}, "no date"),
     "a date that is not text": ({"retrieval": {"retrieved_on": 20260814}}, "no date"),
+    "a date that is not one": ({"retrieval": {"retrieved_on": "not a date"}}, "not an ISO date"),
+    "a date in another spelling": ({"retrieval": {"retrieved_on": "20260814"}}, "not an ISO date"),
+    "a date other than the record's": ({"retrieval": {"retrieved_on": "2031-01-01"}}, "not an ISO date equal"),
+    "a record with no date of its own": ({"header": {"record_date": None}}, "not an ISO date equal"),
+    "the same date, not in ISO spelling, in both places": (
+        {"header": {"record_date": "20260814"}, "retrieval": {"retrieved_on": "20260814"}}, "not an ISO date"),
     "another identification line": ({"identification": {"value": IDENTIFICATION + " "}}, "identification line"),
 }
 
@@ -146,6 +157,51 @@ def test_a_record_that_is_not_json_lines_of_objects_is_refused(tmp_path, text) -
         gen.read_kept_copy(cache, record)
 
 
+# --- the cited record, placed where the fixture cites it ---------------------------------------------------------
+
+
+def _checked(tmp_path: Path) -> tuple[Path, str]:
+    _, record = _write(tmp_path, _record(COPY))
+    return record, hashlib.sha256(record.read_bytes()).hexdigest()
+
+
+def test_the_cited_record_is_placed_at_the_path_the_fixture_cites(tmp_path) -> None:
+    record, digest = _checked(tmp_path)
+    placed = gen.place_cited_record(tmp_path / "out", record, digest)
+    assert placed == tmp_path / "out" / gen.ACQUISITION_RECORD_PATH
+    assert placed.read_bytes() == record.read_bytes()
+
+
+def test_the_same_record_already_there_is_left_alone(tmp_path) -> None:
+    record, digest = _checked(tmp_path)
+    placed = tmp_path / "out" / gen.ACQUISITION_RECORD_PATH
+    placed.parent.mkdir(parents=True)
+    placed.write_bytes(record.read_bytes())
+    assert gen.place_cited_record(tmp_path / "out", record, digest) == placed
+
+
+@pytest.mark.parametrize("held", ["another record", "a directory"])
+def test_something_else_at_the_cited_path_is_refused(tmp_path, held) -> None:
+    record, digest = _checked(tmp_path)
+    placed = tmp_path / "out" / gen.ACQUISITION_RECORD_PATH
+    placed.parent.mkdir(parents=True)
+    if held == "a directory":
+        placed.mkdir()
+    else:
+        placed.write_text('{"record": "header"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match="cites one record and holds another"):
+        gen.place_cited_record(tmp_path / "out", record, digest)
+    if held != "a directory":
+        assert placed.read_text(encoding="utf-8") == '{"record": "header"}\n'
+
+
+def test_a_record_changed_after_it_was_checked_is_refused(tmp_path) -> None:
+    record, _ = _checked(tmp_path)
+    with pytest.raises(SystemExit, match="changed after it was checked"):
+        gen.place_cited_record(tmp_path / "out", record, "0" * 64)
+    assert not (tmp_path / "out" / gen.ACQUISITION_RECORD_PATH).exists()
+
+
 # --- the two flags ----------------------------------------------------------------------------------------------
 
 
@@ -171,7 +227,7 @@ KEPT = ROOT / "cache" / "testpo.440"
 #: ⭐ The control: each kernel's own counts, as every earlier run over it gave them.
 COUNTS = {
     "de440s": (3099, {"quantity_not_carried_by_this_kernel": 1847, "epoch_outside_this_kernel_span": 8255},
-               "The publisher's set spans a wider interval"),
+               "The publisher's set has epochs outside the span of the kernel supplied here"),
     "de440": (11354, {"quantity_not_carried_by_this_kernel": 1847},
               "The kernel supplied here spans every epoch in the publisher's set"),
 }
@@ -202,7 +258,8 @@ def test_a_cache_read_sends_nothing_writes_no_record_and_cites_the_earlier_one(t
     )
     assert gen.main() == 0
 
-    assert not (out / gen.ACQUISITION_RECORD_PATH).exists()
+    # ⭐ No record written: the earlier one's own bytes, at the path the fixture cites.
+    assert (out / gen.ACQUISITION_RECORD_PATH).read_bytes() == record.read_bytes()
     lines = (out / "kernel" / stem / "publisher-test-values.jsonl").read_text(encoding="utf-8").splitlines()
     header = json.loads(lines[0])
     artifact = header["oracle"]["test_artifact"]
@@ -220,3 +277,46 @@ def test_a_cache_read_sends_nothing_writes_no_record_and_cites_the_earlier_one(t
     assert header["summary"]["rows_emitted"] == rows == len(lines) - 1
     assert header["summary"]["excluded_by_reason"] == excluded
     assert header["notes"][0].startswith(note)
+
+
+def test_a_live_run_requests_records_and_dates_today(tmp_path, monkeypatch) -> None:
+    """⭐ The live path, with the request answered by the kept bytes: unchanged but for its label."""
+    for name in ("numpy", "spiceypy", "jplephem"):
+        pytest.importorskip(name)
+    kernel = ROOT / "cache" / "kernels" / "de440s.bsp"
+    if not (kernel.is_file() and KEPT.is_file()):
+        pytest.skip("the pinned kernel or the kept copy is not present")
+    payload = KEPT.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    sent = []
+
+    def answer(url, *, cache, **_kw):
+        sent.append(url)
+        return Retrieval(url=url, final_url=url, status=200, size_bytes=len(payload), sha256=digest,
+                         validators={}, payload=payload, prior_copy_agreed=None, resource=payload,
+                         resource_sha256=digest)
+
+    identity = Generator(repo="github.com/insculptor/Saakshi", script="generators/publisher_testpo.py", commit="0" * 40)
+    monkeypatch.setattr(gen, "generator_for", lambda _script: identity)
+    monkeypatch.setattr(gen, "retrieve", answer)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["publisher_testpo.py", "--kernel", str(kernel), "--out", str(out),
+                                      "--cache", str(tmp_path / "cache")])
+    assert gen.main() == 0
+
+    assert sent == [gen.TESTPO_URL]
+    written = out / gen.ACQUISITION_RECORD_PATH
+    record_lines = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
+    assert record_lines[0]["record_date"] == today()
+    assert next(r for r in record_lines if r.get("finding") == "retrieval")["retrieved_on"] == today()
+    header = json.loads((out / "kernel" / "de440s" / "publisher-test-values.jsonl").read_text(encoding="utf-8")
+                        .splitlines()[0])
+    artifact = header["oracle"]["test_artifact"]
+    assert artifact["retrieval"] == {"kind": "live_request", "meaning": gen.RETRIEVAL_KINDS["live_request"]}
+    assert artifact["acquired"] == today()
+    assert artifact["provenance_record"]["sha256"] == hashlib.sha256(written.read_bytes()).hexdigest()
+    assert header["request"]["regenerate"] == "generators/publisher_testpo.py --kernel <de440s.bsp> --out <dir>"
+    # ⭐ The record the live run writes is one the cache read accepts.
+    (tmp_path / "cache").mkdir(exist_ok=True)
+    (tmp_path / "cache" / "testpo.440").write_bytes(payload)
+    assert gen.read_kept_copy(tmp_path / "cache" / "testpo.440", written).acquired == today()
