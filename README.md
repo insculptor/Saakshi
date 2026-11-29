@@ -278,7 +278,8 @@ python generators/r2_kernel_states.py --kernel <path to de440s.bsp> --out out/
 python generators/inter_de_states.py --kernels <the directory of the six pinned files> \
     --kernel-terms <the publisher's terms page, as read> --grid-values <a geocentric values file> \
     --grid-values-sha256 <its digest> --budget-row <the consumer's row id> --out <a new directory>
-python generators/publisher_testpo.py --kernel <path to de440s.bsp> --out out/
+python generators/publisher_testpo.py --kernel <path to de440s.bsp> --out out/ \
+    [--from-cache --acquisition-record <the record of the live run whose copy is read>]
 python generators/r1_horizons.py --kernel <path to de440s.bsp> --out out/
 python generators/r1_of_date_probe.py --profile <a data profile manifest> \
     --cache <a directory outside this tree> --out <a file outside this tree>
@@ -345,13 +346,18 @@ version and the platform, and ⛔ never a filesystem path. A path describes the 
 ran the recorder rather than the subject, and the writer refuses one in any value of any
 fixture.
 
-⚠ **`publisher_testpo.py` needs the network on every run, and there is no offline path.**
+⚠ **`publisher_testpo.py` asks the network on every run unless told to read the kept copy.**
 Beside the value fixture it writes an *acquisition record* attesting where the published
 test file came from, and ⛔ a cache read is not an acquisition — returning cached bytes and
 stamping today's date on them produces a record that is false in the one field it exists to
 establish. A retained copy is used as a **second** observation to check the first against;
 if the two disagree the run is refused, because one address having served two artifacts is
 not something a recorder may resolve on its own.
+
+⭐ `--from-cache --acquisition-record <record>` sends nothing. It reads the copy a live run
+kept, refuses it unless its digest, size and first line are the ones that run's record
+attests, writes **no** acquisition record, and cites the given one unchanged — with that run's
+date as the file's `acquired`, and `oracle.test_artifact.retrieval.kind` saying `cache_read`.
 
 ## Running the tests
 

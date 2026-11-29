@@ -32,21 +32,26 @@ deviation that has been closed still reads as an open question.
 ⛔ **Recorder, never explainer.** The reproduction check below calls the SPICE Toolkit and
 records residuals. It contains no account of how the Toolkit, or the publisher's own
 Fortran, evaluates anything.
+
+⭐ **Two ways to read the published file, and the fixture says which.** By default the file is
+requested again and an acquisition record of that request is written beside the fixture.
+`--from-cache` sends nothing: it reads the copy a live run kept, refuses it unless it is the
+exact bytes an earlier acquisition record names, and cites THAT record — unchanged, with its
+own date — instead of writing one. ⛔ A cache read is not an acquisition, so it never produces
+an acquisition record and never stamps today's date on the bytes.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import statistics
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-import numpy as np  # noqa: E402
-import spiceypy as sp  # noqa: E402
-from jplephem.spk import SPK  # noqa: E402
 
 from saakshi.acquisition import USER_AGENT, Retrieval, retrieve  # noqa: E402
 from saakshi.fixture import (  # noqa: E402
@@ -147,6 +152,99 @@ SECTION_UNITS: dict[str, str] = {s: u for s, _, u in COORDINATE.values()}
 
 J2000_JD = 2451545.0
 SECONDS_PER_DAY = 86400.0
+
+#: How this run read the published file, and what each answer means.
+RETRIEVAL_KINDS: dict[str, str] = {
+    "live_request": (
+        "the file was requested from the publisher's address by this run, and the acquisition "
+        "record cited beside it attests that request"
+    ),
+    "cache_read": (
+        "⛔ NOT AN ACQUISITION. The file was read from the copy a live run kept, after its digest "
+        "and size were checked against the acquisition record cited beside it, which attests "
+        "that earlier request and carries its date; no request was sent"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class KeptCopy:
+    """The published file as a live run kept it, held to the record of that run."""
+
+    payload: bytes
+    sha256: str
+    size_bytes: int
+    acquired: str
+    record_sha256: str
+    identification: str
+
+
+def read_kept_copy(cache: Path, record: Path) -> KeptCopy:
+    """⭐ THE CACHE-READ PATH. The copy at `cache`, refused unless it is the exact bytes the
+    acquisition record at `record` says were retrieved from this file's address.
+
+    ⛔ A missing or disagreeing copy or record refuses; nothing is fetched in its place.
+    """
+    for what, path in (("kept copy", cache), ("acquisition record", record)):
+        if not path.is_file():
+            raise SystemExit(f"{path}: no {what} to read. ⛔ A cache read never falls back to a request")
+    record_bytes = record.read_bytes()
+    try:
+        lines = [json.loads(line) for line in record_bytes.decode("utf-8").splitlines() if line.strip()]
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"{record}: not a JSON-lines record ({exc})") from exc
+    if not lines or not all(isinstance(line, dict) for line in lines):
+        raise SystemExit(f"{record}: not a JSON-lines record of objects")
+    head, rows = lines[0], lines[1:]
+    oracle = head.get("oracle")
+    if (
+        head.get("record") != "header"
+        or head.get("fixture_kind") != "provenance_record"
+        or head.get("reference") != "instrument"
+        or not isinstance(oracle, dict)
+        or oracle.get("artifact_acquired") != "testpo.440"
+    ):
+        raise SystemExit(f"{record}: not an instrument's acquisition record of testpo.440")
+
+    def only(finding: str) -> dict:
+        found = [row for row in rows if row.get("record") == "row" and row.get("finding") == finding]
+        if len(found) != 1:
+            raise SystemExit(f"{record}: {len(found)} `{finding}` rows, where exactly one is required")
+        return found[0]
+
+    retrieval = only("retrieval")
+    if retrieval.get("url") != TESTPO_URL or retrieval.get("http_status") != 200:
+        raise SystemExit(f"{record}: the retrieval it attests is not a 200 answer from {TESTPO_URL}")
+    payload = cache.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    for key, expected in (("sha256", digest), ("size_bytes", len(payload))):
+        if retrieval.get(key) != expected:
+            raise SystemExit(
+                f"{cache}: {key} {expected!r} is not the {retrieval.get(key)!r} the record attests. "
+                "⛔ The kept copy is not the bytes that were retrieved"
+            )
+    for key in ("resource_sha256", "resource_bytes"):
+        if key in retrieval and retrieval[key] != (digest if key == "resource_sha256" else len(payload)):
+            raise SystemExit(f"{record}: `{key}` disagrees with the kept copy")
+    acquired = retrieval.get("retrieved_on")
+    if not isinstance(acquired, str) or not acquired.strip():
+        raise SystemExit(f"{record}: the retrieval carries no date")
+    identification = only("identification_line").get("value")
+    try:
+        text = payload.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"{cache}: not the ASCII file the record names ({exc})") from exc
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if identification != first:
+        raise SystemExit(f"{cache}: its first line is not the identification line the record attests")
+    return KeptCopy(
+        payload=payload,
+        sha256=digest,
+        size_bytes=len(payload),
+        acquired=acquired,
+        record_sha256=hashlib.sha256(record_bytes).hexdigest(),
+        identification=first,
+    )
 
 
 def _write_acquisition_record(
@@ -318,7 +416,27 @@ def main() -> int:
     parser.add_argument("--kernel", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cache", default=Path("cache"), type=Path)
+    parser.add_argument(
+        "--from-cache",
+        action="store_true",
+        help="read the copy a live run kept, held to --acquisition-record; send nothing",
+    )
+    parser.add_argument(
+        "--acquisition-record",
+        type=Path,
+        help="the acquisition record of the live run whose copy --from-cache reads; it is cited, unchanged",
+    )
     args = parser.parse_args()
+    # ⛔ Before anything is read: a record without the cache read would be ignored, and a cache
+    #    read without a record would have nothing to hold its copy to.
+    if args.from_cache != (args.acquisition_record is not None):
+        parser.error("--from-cache and --acquisition-record are given together or not at all")
+
+    # ⭐ Imported here, not at the top, so the cache-read path above is checkable where no
+    #    ephemeris library is installed.
+    import numpy as np
+    import spiceypy as sp
+    from jplephem.spk import SPK
 
     generator = generator_for(Path(__file__))
     print(describe_reserved_names())
@@ -326,20 +444,38 @@ def main() -> int:
     pin = verify(args.kernel)
     print(f"kernel verified: {pin.dataset} ({pin.profile}) sha256 ok")
 
-    retrieval = retrieve(TESTPO_URL, cache=args.cache / "testpo.440")
-    identification, parsed = _parse(retrieval.payload.decode("ascii"))
-    print(f"parsed {len(parsed)} published values; file sha256 {retrieval.sha256[:16]}...")
+    if args.from_cache:
+        kept = read_kept_copy(args.cache / "testpo.440", args.acquisition_record)
+        kind = "cache_read"
+        payload, artifact_sha, artifact_size, acquired = (
+            kept.payload, kept.sha256, kept.size_bytes, kept.acquired
+        )
+        record_sha = kept.record_sha256
+        identification, parsed = _parse(payload.decode("ascii"))
+        print(
+            f"parsed {len(parsed)} published values from the kept copy (sha256 {artifact_sha[:16]}..., "
+            f"retrieved {acquired}); no request sent"
+        )
+        print(f"acquisition record cited, unchanged: {args.acquisition_record} (sha256 {record_sha[:16]}...)")
+    else:
+        retrieval = retrieve(TESTPO_URL, cache=args.cache / "testpo.440")
+        kind = "live_request"
+        payload, artifact_sha, artifact_size, acquired = (
+            retrieval.payload, retrieval.sha256, retrieval.size_bytes, today()
+        )
+        identification, parsed = _parse(payload.decode("ascii"))
+        print(f"parsed {len(parsed)} published values; file sha256 {artifact_sha[:16]}...")
 
-    # ⭐ Written BEFORE the value fixture, because the value fixture cites it by digest.
-    #    A record produced after the file that points at it could only be pointed at by a
-    #    digest taken of something else.
-    record_path, record_sha = _write_acquisition_record(
-        retrieval,
-        identification=identification,
-        out=args.out,
-        script=Path(__file__),
-    )
-    print(f"acquisition record -> {record_path} (sha256 {record_sha[:16]}...)")
+        # ⭐ Written BEFORE the value fixture, because the value fixture cites it by digest.
+        #    A record produced after the file that points at it could only be pointed at by a
+        #    digest taken of something else.
+        record_path, record_sha = _write_acquisition_record(
+            retrieval,
+            identification=identification,
+            out=args.out,
+            script=Path(__file__),
+        )
+        print(f"acquisition record -> {record_path} (sha256 {record_sha[:16]}...)")
 
     sp.furnsh(str(args.kernel))
     # ⭐ The span is read off the supplied file, never hard-coded: a constant here would
@@ -376,7 +512,7 @@ def main() -> int:
             exclude("coordinate_index_out_of_range")
             continue
         if not (span_start_jd <= entry["jed_tdb"] <= span_end_jd):
-            # ⚠ The published set spans 1550–2650; this kernel is the time subset.
+            # ⚠ The published set spans 1550–2650; a kernel of a shorter span is a time subset.
             exclude("epoch_outside_this_kernel_span")
             continue
 
@@ -464,8 +600,11 @@ def main() -> int:
             ),
             "test_artifact": {
                 "identity": "testpo.440",
-                "sha256": retrieval.sha256,
-                "acquired": today(),
+                "sha256": artifact_sha,
+                # ⛔ The date of the request that obtained these bytes — today only when this
+                #    run sent it.
+                "acquired": acquired,
+                "retrieval": {"kind": kind, "meaning": RETRIEVAL_KINDS[kind]},
                 # ⭐ The half a digest cannot cover. `sha256` says these bytes hash to this
                 #    value; it says nothing about where they came from, and a local file
                 #    with the right name hashes just as convincingly. The record names the
@@ -482,7 +621,7 @@ def main() -> int:
                     ),
                 },
                 "url": TESTPO_URL,
-                "size_bytes": retrieval.size_bytes,
+                "size_bytes": artifact_size,
                 "identification_line": identification,
                 "values_are": (
                     "taken from the original integration, for checking a reader of the "
@@ -561,7 +700,15 @@ def main() -> int:
                 "within the supplied kernel's span. Every exclusion is counted by reason "
                 "in `summary`"
             ),
-            "regenerate": "generators/publisher_testpo.py --kernel <de440s.bsp> --out <dir>",
+            "regenerate": (
+                f"generators/publisher_testpo.py --kernel <{pin.dataset}> --out <dir>"
+                + (
+                    " --from-cache --acquisition-record <the record "
+                    "`oracle.test_artifact.provenance_record` cites>"
+                    if args.from_cache
+                    else ""
+                )
+            ),
         },
         # ⛔ NOT `reference_only`. That value means "committed but not compared", and a file
         # carrying it cannot pass whatever band is set for it — the wrong value for a fixture
@@ -714,8 +861,13 @@ def main() -> int:
             "host": host_record(),
         },
         notes=[
+            # ⚠ Stated from the count, not assumed: a kernel of the publisher's whole span
+            #   excludes no epoch, and the sentence that fits a shorter one would be false there.
             "The publisher's set spans a wider interval than the kernel supplied here; "
-            "excluded epochs are counted, never dropped silently.",
+            "excluded epochs are counted, never dropped silently."
+            if excluded.get("epoch_outside_this_kernel_span")
+            else "The kernel supplied here spans every epoch in the publisher's set; no value "
+            "was excluded for its epoch.",
             "Nutation and libration values are excluded because a planetary-position "
             "kernel does not carry them. That is a property of the kernel, not a gap in "
             "the evidence.",
