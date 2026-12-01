@@ -1010,3 +1010,157 @@ def test_a_row_refused_mid_write_leaves_no_file(tmp_path):
     with pytest.raises(FixtureContractError, match="no entry in `classification`"):
         write_jsonl(path, numeric(section_units=UNITS), rows)
     assert not path.exists()
+
+
+# --- members a reference registers for its header ----------------------------------------
+#
+# ⭐ A reference's reader may require members at the header's top level that belong to no
+# section — an element that has no row, a constant every row was computed with. They are
+# registered per reference, closed, and held to every rule a row is held to.
+
+
+def _constituent(**over) -> Header:
+    base = dict(reference="R7", budget_row=None, classification={"position": {"class": "reference_only"}})
+    base.update(over)
+    return numeric(**base)
+
+
+DISC = {"jd_tdb_bits": bits(2451545.0), "target": 4, "inputs": {**patterned("p", [1.0, 0.0, 0.0])}}
+CONSTANTS = {"deflector": 10, **patterned("gm_km3_s2", 1.5)}
+
+
+def test_a_registered_member_is_written_at_the_headers_top_level(tmp_path):
+    header = _constituent(header_members={"inside_disc": [DISC], "deflector_constants": [CONSTANTS]})
+    path = tmp_path / "m.jsonl"
+    write_jsonl(path, header, [{"section": "position"}], declared_sections=["position"])
+    written = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert written["inside_disc"] == [DISC] and written["deflector_constants"] == [CONSTANTS]
+    assert "header_members" not in written
+    assert "inside_disc" not in _constituent().as_json()  # ⭐ a header without them writes what it always wrote
+
+
+def test_an_empty_list_is_a_registered_member_too():
+    validate_header(_constituent(header_members={"inside_disc": []}), where="t")  # ⛔ must not raise
+
+
+@pytest.mark.parametrize(
+    "over, match",
+    [
+        (dict(header_members={"inside_disc": []}, reference="R2", budget_row="K-b"), "not registered"),
+        (dict(header_members={"other_member": []}), "not registered"),
+        (dict(header_members={"summary": []}), "already defines"),
+        (dict(header_members={}), "empty"),
+        (dict(header_members={"inside_disc": {"a": 1}}), "list of objects"),
+        (dict(header_members={"inside_disc": [1.5]}), "list of objects"),
+        (dict(header_members={"inside_disc": "text"}), "list of objects"),
+    ],
+    ids=["a reference that registers none", "a member outside the set", "a field of the contract",
+         "an empty map", "an object", "a list of numbers", "a string"],
+)
+def test_a_member_the_reference_does_not_register_is_refused(over, match):
+    with pytest.raises(FixtureContractError, match=match):
+        validate_header(_constituent(**over), where="t")
+
+
+def test_registered_members_are_for_numeric_pins_only():
+    header = Header(fixture_kind="provenance_record", reference="R7", generator=GEN, generated="2026-08-04",
+                    oracle={"x": "y"}, attests="a", authority={"a": "b"}, record_date="2026-08-04",
+                    header_members={"inside_disc": []})
+    with pytest.raises(FixtureContractError, match="numeric pins only"):
+        validate_header(header, where="t")
+
+
+@pytest.mark.parametrize(
+    "entry, match",
+    [
+        ({**DISC, "inputs": {"p": [1.0, 0.0, 0.0], "p_bits": [bits(2.0), bits(0.0), bits(0.0)]}}, "different numbers"),
+        ({**DISC, "Target": 4}, "lower_snake_case"),
+        ({**DISC, "count": 2**53 + 1}, "larger than"),
+        ({**DISC, "where": "/Users/someone/file"}, "absolute path"),
+    ],
+    ids=["a pattern that disagrees", "a capitalised key", "an integer past 2^53", "an absolute path"],
+)
+def test_a_members_contents_are_held_to_every_rule_a_row_is(entry, match):
+    with pytest.raises(FixtureContractError, match=match):
+        validate_header(_constituent(header_members={"inside_disc": [entry]}), where="t")
+
+
+def test_notes_may_be_one_string_where_a_reader_takes_one():
+    assert _constituent(notes="one line of text").as_json()["notes"] == "one line of text"
+    assert numeric(notes=("a", "b")).as_json()["notes"] == ["a", "b"]  # ⭐ lines still written as a list
+
+
+# --- the header's stated exemptions: a disc entry's instant, and the chosen arguments ------------
+
+
+def test_the_header_exemptions_are_stated_once():
+    """⛔ Two places, stated once: widening either is a change to this line and this test."""
+    from saakshi import fixture as contract
+
+    assert contract.UNPAIRED_IN_HEADER == (("inside_disc[]", "jd_tdb_bits"), ("oracle.legs", None))
+
+
+def test_a_disc_entry_may_name_its_instant_by_its_pattern_alone():
+    validate_header(_constituent(header_members={"inside_disc": [DISC]}), where="t")  # ⛔ must not raise
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        _constituent(header_members={"deflector_constants": [{"deflector": 10, "jd_tdb_bits": bits(1.5)}]}),
+        _constituent(header_members={"inside_disc": [{**DISC, "inputs": {"jd_tdb_bits": bits(1.5)}}]}),
+        _constituent(summary={"inside_disc": [{"jd_tdb_bits": bits(1.5)}]}),
+        _constituent(header_members={"inside_disc": [{**DISC, "other_bits": bits(1.5)}]}),
+    ],
+    ids=["the same key in another member", "an object nested inside the entry", "a list of that name elsewhere",
+         "another pattern key in the entry"],
+)
+def test_anywhere_else_an_instant_pattern_without_its_value_is_still_refused(header):
+    with pytest.raises(FixtureContractError, match="names no value"):
+        validate_header(header, where="t")
+
+
+def test_a_rows_instant_pattern_still_needs_its_value(tmp_path):
+    with pytest.raises(FixtureContractError, match="names no value"):
+        write_jsonl(tmp_path / "a.jsonl", _constituent(), [{"section": "position", "jd_tdb_bits": bits(1.5)}],
+                    declared_sections=["position"])
+
+
+@pytest.mark.parametrize("bad", ["3FF8000000000000", "zz", 1.5, None, [bits(1.5)]])
+def test_the_instant_pattern_it_lets_stand_alone_is_still_checked(bad):
+    with pytest.raises(FixtureContractError, match="not a bit pattern"):
+        validate_header(_constituent(header_members={"inside_disc": [{**DISC, "jd_tdb_bits": bad}]}), where="t")
+
+
+def test_beside_its_value_the_instant_pattern_is_paired_as_anywhere_else():
+    entry = {**DISC, "jd_tdb": 2451545.5}
+    with pytest.raises(FixtureContractError, match="different numbers"):
+        validate_header(_constituent(header_members={"inside_disc": [entry]}), where="t")
+
+
+LEGS = {"dlim_bits": bits(1e-20), "sun_distance_far_au_bits": bits(1e30)}
+
+
+def test_the_chosen_arguments_may_stand_as_patterns_alone():
+    validate_header(_constituent(oracle={"legs": LEGS}), where="t")  # ⛔ must not raise
+
+
+@pytest.mark.parametrize(
+    "oracle",
+    [{"other": LEGS}, {"legs": {"nested": LEGS}}, {"legs": LEGS, "build": {"dlim_bits": bits(1e-20)}}],
+    ids=["another object of the oracle", "an object nested inside legs", "the same key elsewhere in the oracle"],
+)
+def test_anywhere_else_in_the_oracle_a_pattern_without_its_value_is_still_refused(oracle):
+    with pytest.raises(FixtureContractError, match="names no value"):
+        validate_header(_constituent(oracle=oracle), where="t")
+
+
+@pytest.mark.parametrize("bad", ["3FF8000000000000", 1e-20, [bits(1e-20)]])
+def test_a_chosen_argument_standing_alone_is_still_checked_as_a_pattern(bad):
+    with pytest.raises(FixtureContractError, match="not a bit pattern"):
+        validate_header(_constituent(oracle={"legs": {"dlim_bits": bad}}), where="t")
+
+
+def test_beside_its_value_a_chosen_argument_is_paired_as_anywhere_else():
+    with pytest.raises(FixtureContractError, match="different numbers"):
+        validate_header(_constituent(oracle={"legs": {"dlim": 1e-19, "dlim_bits": bits(1e-20)}}), where="t")

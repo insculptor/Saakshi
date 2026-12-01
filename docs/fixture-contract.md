@@ -164,6 +164,27 @@ describes, and a reader takes it from the file rather than from prose.
   differs from the number of units. A value with one component is still a list of one.
 * A section the map does not list is not held to it.
 
+## Members a reference registers for its header
+
+A reference's reader may require members at the header's **top level** that belong to no
+section: an element that has no row, or a constant every row was computed with. They are
+recorded provenance, not values under comparison, so they cannot be rows; and they describe
+the subject rather than the oracle, so they are not part of `oracle`.
+
+* They are registered **per reference, as a closed set**, in `REFERENCE_HEADER_MEMBERS`
+  (`fixture.py`). Today one reference registers two: `R7` — `inside_disc` and
+  `deflector_constants`.
+* ⛔ Refused at the header: on any kind but a numeric pin; on a reference that registers none;
+  a member outside its reference's set; a name this contract already uses; a value that is not
+  a list of objects. An empty list is admitted.
+* ⭐ Their contents are held to every rule a row is held to — lower_snake_case keys, no
+  reserved name in a key, a pattern beside every decimal it names and agreeing with it, no
+  integer past 2<sup>53</sup>, no absolute path — by the same walk.
+* A header without them writes what it always wrote.
+
+`notes` is free text either way: lines, written as a list, or one string, written as one
+string where a reader takes one.
+
 ## A bit pattern is for a measurement, and a count is not a measurement
 
 A recorded value that is a double is written twice — as a decimal, and as the IEEE-754 bit
@@ -261,6 +282,17 @@ a list, not a header's; any other pattern key in it still has to name its value;
 are still checked, sixteen lowercase hex digits each; and a `values` written beside them is
 still paired and verified like any other. Widening it is a change to `UNPAIRED_PATTERNS` in
 `fixture.py` and to the tests that hold it there.
+
+⭐ **Two more, in a header, stated the same way** (`UNPAIRED_IN_HEADER`). In an entry of a
+header's `inside_disc` list, `jd_tdb_bits` may stand with no `jd_tdb` beside it: the entry names
+its instant by that pattern alone, and its reader admits exactly that member there and refuses
+the decimal. And in the header's `oracle.legs`, every pattern key may stand alone: it states the
+arguments chosen for the calls by their patterns, and its reader closes the object to them.
+⛔ **Those keys in those objects.** An object nested inside either, the same key anywhere else in
+the header and every row are held to the pairing rule as before; each pattern is still checked,
+sixteen lowercase hex digits; and a decimal written beside one is still paired and verified.
+Widening either is a change to `UNPAIRED_IN_HEADER` in `fixture.py` and to the tests that hold it
+there.
 
 ⭐ This reaches all three carrying forms — the flattened leaf model (`number`/`bits`), the
 scalar sibling (`jd_ut`/`jd_ut_bits`) and the parallel array (`values`/`values_bits`). ⚠

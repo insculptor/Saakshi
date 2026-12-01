@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, fields as dc_fields
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -195,6 +195,32 @@ _PATTERN_RE = re.compile(r"^[0-9a-f]{16}$")
 #: :func:`_verify_pattern_pairs`.
 UNPAIRED_PATTERNS = ("returned_values", "values_bits")
 _UNPAIRED_PATH_RE = re.compile(r"row\[\d+\]\." + re.escape(UNPAIRED_PATTERNS[0]))
+
+#: ⭐ **The pairing rule's stated exemptions in a header** — (where, which key): a pattern the header's reader admits
+#: alone and whose decimal it refuses, so the decimal that would pair it cannot be written there.
+#:
+#: * an entry of a header's ``inside_disc`` list (a registered member) names its instant by ``jd_tdb_bits`` alone;
+#: * ``oracle.legs`` states the arguments chosen for the calls by their patterns alone — every pattern key in it.
+#:
+#: ⛔ **Those keys in those objects, and nowhere else**: an entry of the list itself and ``oracle.legs`` itself (not an
+#: object nested deeper, not a row's). Each pattern is still checked as one pattern, and a decimal written beside one
+#: is still paired and verified like any other. See :func:`_verify_pattern_pairs`.
+UNPAIRED_IN_HEADER: tuple[tuple[str, str | None], ...] = (
+    ("inside_disc[]", "jd_tdb_bits"),
+    ("oracle.legs", None),
+)
+_UNPAIRED_IN_HEADER_RE = tuple(
+    (re.compile(r"header\." + re.escape(where).replace(r"\[\]", r"\[\d+\]")), key) for where, key in UNPAIRED_IN_HEADER
+)
+
+#: ⭐ **The members a reference's reader requires at a header's top level, beside this contract's own** — per
+#: reference, a closed set. They carry recorded provenance that belongs to no section (an element that has no row, a
+#: constant every row was computed with), so they cannot be rows and are not part of ``oracle``. ⛔ A member on a
+#: reference that registers none, a member outside the set, or one on any kind but a numeric pin is refused; each is a
+#: list of objects, held to every rule a row is held to (keys, patterns, integers, paths).
+REFERENCE_HEADER_MEMBERS: Mapping[str, frozenset[str]] = {
+    "R7": frozenset({"inside_disc", "deflector_constants"}),
+}
 
 
 class FixtureContractError(Exception):
@@ -410,9 +436,13 @@ class Header:
     attests: str | None = None
     authority: Mapping[str, Any] | None = None
     record_date: str | None = None
+    #: ⭐ Optional, numeric pins only: the members :data:`REFERENCE_HEADER_MEMBERS` registers for this reference, each
+    #: written at the header's top level under its own name.
+    header_members: Mapping[str, Any] | None = None
     # free-form, always permitted
     title: str | None = None
-    notes: Sequence[str] = dc_field(default_factory=tuple)
+    #: Lines of text, written as a list; or one string, written as one string where a reader takes one.
+    notes: Sequence[str] | str = dc_field(default_factory=tuple)
     summary: Mapping[str, Any] | None = None
     row_schema: Mapping[str, str] | None = None
     contract_deviation: Sequence[Mapping[str, str]] | None = None
@@ -446,8 +476,13 @@ class Header:
             value = getattr(self, name)
             if value is not None:
                 out[name] = value
+        for name, value in (self.header_members or {}).items():
+            if name in out or name == "notes":
+                # ⛔ A registered member never shadows this contract's own field (validate_header refuses it first).
+                raise FixtureContractError(f"header member {name!r} would overwrite a field of the contract")
+            out[name] = value
         if self.notes:
-            out["notes"] = list(self.notes)
+            out["notes"] = self.notes if isinstance(self.notes, str) else list(self.notes)
         return out
 
 
@@ -514,6 +549,9 @@ def validate_header(
 
     if header.section_units is not None:
         _validate_section_units(header, where=where, kind=kind)
+
+    if header.header_members is not None:
+        _validate_header_members(header, where=where, kind=kind)
 
     if kind == "worked_example" and header.budget_basis != "source_reproduction":
         _fail(where, kind, "budget_basis", "must be 'source_reproduction'")
@@ -638,6 +676,32 @@ def _validate_section_units(header: Header, *, where: str, kind: str) -> None:
             if outside:
                 _fail(where, kind, f"{label}.{stem}",
                       f"{outside} outside the units {sorted(SECTION_UNIT_TOKENS)}")
+
+
+def _validate_header_members(header: Header, *, where: str, kind: str) -> None:
+    """``header_members``: the members :data:`REFERENCE_HEADER_MEMBERS` registers for the header's reference.
+
+    ⛔ Refused: on any kind but a numeric pin; an empty map; a reference that registers none; a member outside its set;
+    a name this contract already uses; a value that is not a list of objects. ⭐ Their contents are then held by the
+    header's own scan (:func:`_scan_keys`) to every rule a row is held to.
+    """
+    members = header.header_members
+    if kind != "numeric_pin":
+        _fail(where, kind, "header_members", "registered header members are defined for numeric pins only")
+    if not isinstance(members, Mapping) or not members:
+        _fail(where, kind, "header_members", "present but empty or not an object")
+    registered = REFERENCE_HEADER_MEMBERS.get(header.reference, frozenset())
+    own = {f.name for f in dc_fields(Header)} | {"record", "schema_version"}
+    for name, value in members.items():
+        if name in own:
+            _fail(where, kind, f"header_members.{name}", "names a field this contract already defines")
+        if name not in registered:
+            _fail(where, kind, f"header_members.{name}",
+                  f"not registered for reference {header.reference!r}; registered: {sorted(registered) or 'none'}")
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or not all(
+            isinstance(item, Mapping) for item in value
+        ):
+            _fail(where, kind, f"header_members.{name}", "not a list of objects")
 
 
 def _check_row_units(path: Path, header: Header, row: Mapping[str, Any], index: int) -> None:
@@ -794,10 +858,12 @@ def _verify_pattern_pairs(node: Mapping[str, Any], *, where: str, path: str) -> 
     by this — and 108 768 of those pairs had never been checked by anything, because
     ``leaves.verify_bits`` only ever reached the leaf model.
 
-    ⭐ **One exemption, stated in** :data:`UNPAIRED_PATTERNS`: in a row's own
-    ``returned_values`` object, ``values_bits`` may name no value. It waives the partner and
-    nothing else — the list must still be bit patterns, and a partner that *is* written beside
-    it is resolved and verified as anywhere.
+    ⭐ **The exemptions, each stated.** :data:`UNPAIRED_PATTERNS`: in a row's own
+    ``returned_values`` object, ``values_bits`` may name no value. :data:`UNPAIRED_IN_HEADER`: in
+    an entry of a header's ``inside_disc`` list, ``jd_tdb_bits``; and in the header's
+    ``oracle.legs``, every pattern key. Each waives the partner and nothing else — the patterns
+    must still be bit patterns, and a partner that *is* written beside one is resolved and
+    verified as anywhere.
     """
     keys = list(node)
     for key in keys:
@@ -806,6 +872,16 @@ def _verify_pattern_pairs(node: Mapping[str, Any], *, where: str, path: str) -> 
         partner = resolve_pattern_partner(key, keys)
         if partner is None and key == UNPAIRED_PATTERNS[1] and _UNPAIRED_PATH_RE.fullmatch(path):
             _verify_unpaired_patterns(node[key], where=where, path=f"{path}.{key}")
+            continue
+        if partner is None and any(
+            where.fullmatch(path) and (only is None or only == key) for where, only in _UNPAIRED_IN_HEADER_RE
+        ):
+            pattern = node[key]
+            if not isinstance(pattern, str) or not _PATTERN_RE.match(pattern):
+                raise FixtureContractError(
+                    f"{where}: {path}.{key}: {pattern!r} is not a bit pattern — sixteen lowercase hex digits, as "
+                    "bits() writes them; with no decimal beside it, the pattern is all a reader has"
+                )
             continue
         if partner is None:
             raise FixtureContractError(
