@@ -1,8 +1,9 @@
-"""Light deflection by the IAU's library: the geometry declared, the own-system rule, the disc, the three legs.
+"""Light deflection by the IAU's library: the elements, the declared arithmetic, the own-system rule, the disc, the
+four aberration calls and the three changes.
 
-⭐ The geometry and the refusals run anywhere. The end-to-end half runs only where a build of the pinned library
-(``R7_SOFA_BUILD``, ``R7_SOFA_SOURCE``), the two constants files (``R7_NAIF_GM``, ``R7_NAIF_RADII``) and the
-short-span kernel (``cache/kernels/de440s.bsp``) are present.
+⭐ The geometry, the arithmetic and the refusals run anywhere (the toolkit is faked where it is needed). The end-to-end
+half runs only where a build of the pinned library (``R7_SOFA_BUILD``, ``R7_SOFA_SOURCE``), the two constants files
+(``R7_NAIF_GM``, ``R7_NAIF_RADII``) and the short-span kernel (``cache/kernels/de440s.bsp``) are present.
 """
 
 from __future__ import annotations
@@ -31,6 +32,49 @@ IDENTITY = Generator(repo="github.com/insculptor/Saakshi", script=d.SCRIPT, comm
 BY_ID = {x["id"]: x for x in d.DEFLECTORS}
 
 
+# --------------------------------------------------------------------------------------
+# The chosen arguments, and the declared arithmetic
+# --------------------------------------------------------------------------------------
+
+
+def test_the_chosen_arguments_are_the_ones_their_reader_closes_the_legs_to():
+    assert (bits(d.DLIM), bits(d.SUN_FAR_AU), bits(d.SUN_CONTROL_AU)) == (
+        "3bc79ca10c924223", "46293e5939a08cea", "4c63e9e4e4c2f344")
+
+
+def test_the_routine_tokens_are_the_three_sections_in_order():
+    assert d.SECTIONS == ("change_s3_with_s4_w", "change_s3_as_called", "change_s3_with_s4_w_control")
+    assert d.CARRIER == "change_s3_with_s4_w"
+    assert d.ROUTINES["change_s3_with_s4_w"] == "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=1e30au)"
+    assert d.ROUTINES["change_s3_as_called"] == "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=true)"
+    assert d.ROUTINES["change_s3_with_s4_w_control"] == "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=1e60au)"
+
+
+def _order_matters():
+    """A vector whose norm differs between ``(x*x + y*y) + z*z`` and ``x*x + (y*y + z*z)``."""
+    for k in range(1, 200000):
+        x = [1.0, k * 1e-9 + 0.1, 3.0 + k * 7e-9]
+        if math.sqrt((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2]) != math.sqrt(x[0] * x[0] + (x[1] * x[1] + x[2] * x[2])):
+            return x
+    raise AssertionError("no vector found")  # pragma: no cover
+
+
+def test_the_normalisation_is_the_declared_sum_order_and_one_division_per_component():
+    x = _order_matters()
+    n = math.sqrt((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2])
+    assert [bits(c) for c in d.unit(x)] == [bits(x[0] / n), bits(x[1] / n), bits(x[2] / n)]
+
+
+def test_a_change_is_one_subtraction_per_component():
+    a, b = [1.0, 0.25, -3.5], [0.5, 0.25, 1e-300]
+    assert d.change(a, b) == [0.5, 0.0, -3.5 - 1e-300]
+
+
+# --------------------------------------------------------------------------------------
+# The geometry
+# --------------------------------------------------------------------------------------
+
+
 def test_the_closest_approach_is_the_foot_of_the_perpendicular_held_to_the_ray():
     x_o, k = [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]  # source along +x, light travelling towards -x
     assert d.closest_approach([5.0, 3.0, 0.0], x_o, k, 10.0) == 5.0
@@ -53,24 +97,160 @@ def test_a_body_never_deflects_light_from_its_own_system():
         assert not d.applicable(system, BY_ID[system])
         assert d.applicable(9, BY_ID[system]) and d.applicable(10, BY_ID[system])
     assert all(d.applicable(301, x) for x in d.DEFLECTORS)
+    assert [x["id"] for x in d.DEFLECTORS] == [2, 5, 6, 7, 8, 10]  # ⭐ NAIF ascending, the states' order
 
 
-def test_the_longitude_of_date_is_taken_through_the_matrix_and_the_obliquity():
-    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-    assert d.longitude_of_date([0.0, 1.0, 0.0], identity, 0.0) == math.pi / 2
-    assert abs(d.longitude_of_date([0.0, -1.0, 0.0], identity, 0.0) - 1.5 * math.pi) < 1e-15
-    # ⭐ R1(eps): an ecliptic direction at 45 degrees, written in the equatorial frame, reads back as 45 degrees
-    eps, h = 0.4, math.sqrt(0.5)
-    equatorial = [h, h * math.cos(eps), h * math.sin(eps)]
-    assert abs(d.longitude_of_date(equatorial, identity, eps) - math.pi / 4) < 1e-15
-    # ⭐ the matrix row-major: a quarter turn about z, [[0,-1,0],[1,0,0],[0,0,1]], takes x to y (90 degrees);
-    # read column-major it would take x to -y (270 degrees)
-    quarter = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    assert d.longitude_of_date([1.0, 0.0, 0.0], quarter, 0.0) == math.pi / 2
+AU = d.AU_KM
 
 
-def test_a_longitude_difference_is_folded_and_in_arcseconds():
-    assert abs(d.wrapped_arcsec(1e-6, 2 * math.pi - 1e-6) - 2e-6 * d.ARCSEC_PER_RADIAN) < 1e-9
+class FakeToolkit:
+    """Fixed barycentric positions (km), and every epoch each body was read at."""
+
+    def __init__(self, positions):
+        self.positions = positions
+        self.reads: list[tuple[str, float]] = []
+
+    def furnsh(self, _):
+        pass
+
+    def spkezr(self, body, et, *_):
+        self.reads.append((body, et))
+        return [*self.positions[body], 30.0, 0.0, 0.0], 0.0
+
+    def spkpos(self, body, et, frame, corr, observer):
+        self.reads.append((body, et))
+        x = self.positions[body]
+        if observer == "399":
+            o = self.positions["399"]
+            return [x[i] - o[i] for i in range(3)], 1000.0
+        return list(x), 0.0
+
+
+CONSTS = {i: {"gm_km3_s2": float(i), "equatorial_radius_km": 1000.0} for i in (2, 5, 6, 7, 8, 10)}
+
+
+def _far(**near):
+    """Every body well off the ray along +x, except those given."""
+    positions = {"399": [0.0, 0.0, 0.0]}
+    for target in d.TARGETS:
+        positions[str(target)] = [10.0 * AU, 0.0, 0.0]
+    positions["10"] = [0.0, 5.0 * AU, 0.0]
+    for k, body in enumerate((2, 5, 6, 7, 8)):
+        positions[str(body)] = [(k + 1) * AU, (k + 2) * AU, 0.0]
+    positions.update(near)
+    return positions
+
+
+def test_the_applied_deflectors_are_taken_in_decreasing_distance_and_their_epoch_is_the_one_read():
+    sp = FakeToolkit(_far())
+    jd = 2460000.5
+    [el] = d.geometry([(301, jd)], Path("k"), CONSTS, sp)
+    assert not el["disc"] and [s["state"] for s in el["states"]] == ["applied"] * 6
+    em = [s["em_au"] for s in el["order"]]
+    assert em == sorted(em, reverse=True)
+    lines = d.deflect_requests([el])
+    assert lines[0].split()[:2] == ["D", "0"] and lines[0].split()[5] == "6"
+    for s in el["states"]:
+        # ⭐ the recorded Julian date is the one read, through the instant's own conversion
+        assert (str(s["deflector"]), d.et_of(s["closest_approach_jd_tdb"])) in sp.reads
+        assert s["closest_approach_jd_tdb"] <= jd
+
+
+def test_a_ray_inside_a_disc_is_a_disc_element_with_every_other_deflector_not_computed():
+    sp = FakeToolkit(_far(**{"5": [5.0 * AU, 10.0, 0.0]}))  # Jupiter's barycentre on the ray, inside its radius
+    [el] = d.geometry([(4, 2460000.5)], Path("k"), CONSTS, sp)
+    assert el["disc"]
+    states = {s["deflector"]: s["state"] for s in el["states"]}
+    assert states == {2: "not_computed", 5: "ray_inside_disc", 6: "not_computed", 7: "not_computed",
+                      8: "not_computed", 10: "not_computed"}
+    [own] = d.geometry([(299, 2460000.5)], Path("k"), CONSTS, FakeToolkit(_far(**{"5": [5.0 * AU, 10.0, 0.0]})))
+    assert {s["deflector"]: s["state"] for s in own["states"]}[2] == "not_computed"  # ⭐ the own-system one too
+
+
+def test_a_ray_inside_two_discs_is_refused():
+    sp = FakeToolkit(_far(**{"5": [5.0 * AU, 10.0, 0.0], "6": [6.0 * AU, -10.0, 0.0]}))
+    with pytest.raises(d.Refusal, match="inside 2 discs"):
+        d.geometry([(4, 2460000.5)], Path("k"), CONSTS, sp)
+
+
+def test_the_four_aberration_calls_are_the_deflected_direction_then_p_at_three_distances():
+    p = d.unit([1.0, 2.0, 3.0])
+    el = {"inputs": {"p": p, "observer_velocity_c": [1e-4, 0.0, 0.0], "sun_distance_au": 1.25,
+                     "reciprocal_lorentz_factor": 0.99}}
+    deflected = [1.0, 2.0000001, 3.0]
+    calls = [line.split() for line in d.aberrate_requests([el], {0: deflected})]
+    assert [c[1] for c in calls] == ["0", "1", "2", "3"]
+    assert calls[0][2:5] == [bits(x) for x in d.unit(deflected)]  # ⭐ normalised before the routine
+    assert all(c[2:5] == [bits(x) for x in p] for c in calls[1:])
+    assert [d.value_of(c[8]) for c in calls] == [1.25, 1e30, 1.25, 1e60]
+
+
+def test_the_three_changes_pair_the_first_call_with_each_other():
+    proper = {0: [1.0, 1.0, 1.0], 1: [0.5, 0.5, 0.5], 2: [0.25, 0.25, 0.25], 3: [0.75, 0.75, 0.75]}
+    assert d.changes(proper, 0) == {"change_s3_with_s4_w": [0.5] * 3, "change_s3_as_called": [0.75] * 3,
+                                    "change_s3_with_s4_w_control": [0.25] * 3}
+
+
+# --------------------------------------------------------------------------------------
+# The elements
+# --------------------------------------------------------------------------------------
+
+
+def _values_file(tmp_path, jds, *, order=None, mutate=None):
+    rows = [{"record": "header", "reference": "R1", "generator": {"repo": "r", "script": "s", "commit": "c"}}]
+    for section in ("state_none", "state_lt_s"):
+        for target in order or d.TARGETS:
+            for jd in jds:
+                rows.append({"record": "row", "section": section, "target": target, "jd_tdb": jd,
+                             "jd_tdb_bits": bits(jd)})
+    if mutate:
+        mutate(rows)
+    path = tmp_path / "values.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_elements_are_the_values_files_own_in_its_order(tmp_path):
+    path, digest = _values_file(tmp_path, [2451545.0, 2460000.5])
+    elements, ids, source = d.read_elements(path, digest)
+    assert elements == [(t, jd) for t in d.TARGETS for jd in (2451545.0, 2460000.5)]
+    assert ids == {bits(2451545.0): "e000", bits(2460000.5): "e001"}
+    assert source["file_sha256"] == digest and source["count"] == 2 and "r s at c" in source["produced_by"]
+
+
+def _swap_two(rows):
+    rows[-1], rows[-2] = rows[-2], rows[-1]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (dict(order=tuple(reversed(d.TARGETS))), "target by target"),
+        (dict(mutate=_swap_two), "target by target"),
+        (dict(mutate=lambda rows: rows.pop()), "target by target"),
+        (dict(mutate=lambda rows: rows.append(dict(rows[-1]))), "repeated"),
+        (dict(mutate=lambda rows: rows[-1].update(jd_tdb_bits=bits(1.0))), "different numbers"),
+        (dict(mutate=lambda rows: rows[-1].update(target="9")), "integer"),
+        (dict(mutate=lambda rows: rows[0].update(reference="R7")), "R1"),
+    ],
+    ids=["targets in another order", "instants not ascending", "an element missing", "an element repeated",
+         "a pattern that disagrees", "a target that is text", "another reference"],
+)
+def test_a_values_file_that_is_not_the_grid_is_refused(tmp_path, kwargs, match):
+    path, digest = _values_file(tmp_path, [2451545.0, 2460000.5], **kwargs)
+    with pytest.raises(d.Refusal, match=match):
+        d.read_elements(path, digest)
+
+
+def test_a_values_file_of_another_digest_is_refused(tmp_path):
+    path, _ = _values_file(tmp_path, [2451545.0])
+    with pytest.raises(d.Refusal, match="sha256"):
+        d.read_elements(path, "0" * 64)
+
+
+# --------------------------------------------------------------------------------------
+# The driver, and the record
+# --------------------------------------------------------------------------------------
 
 
 def _fake(tmp_path, lines):
@@ -80,39 +260,46 @@ def _fake(tmp_path, lines):
     return path
 
 
-def test_the_driver_is_held_to_its_version_its_shape_and_its_count(tmp_path):
-    row = "L 0 " + " ".join([bits(1.0)] * 12)
-    assert d.run_driver(_fake(tmp_path, ["V deflection_legs 1", row]), ["C 0"])[0]["natural"] == [1.0] * 3
-    for lines, match in ((["V other", row], "stopped"), (["V deflection_legs 1", row[:-17]], "answered"),
-                         (["V deflection_legs 1"], "answers for")):
+def test_the_driver_is_held_to_its_version_its_kind_its_shape_and_its_count(tmp_path):
+    row = "P 0 " + " ".join([bits(1.0)] * 3)
+    assert d.run_driver(_fake(tmp_path, [d.DRIVER_VERSION, row]), ["A 0"], "P") == {0: [1.0] * 3}
+    for lines, match in (([ "V deflection_legs 1", row], "stopped"), ([d.DRIVER_VERSION, "N" + row[1:]], "answered"),
+                         ([d.DRIVER_VERSION, row[:-17]], "answered"), ([d.DRIVER_VERSION, row, row], "answered"),
+                         ([d.DRIVER_VERSION], "answers for")):
         with pytest.raises(d.Refusal, match=match):
-            d.run_driver(_fake(tmp_path, lines), ["C 0"])
+            d.run_driver(_fake(tmp_path, lines), ["A 0"], "P")
 
 
-def test_a_frame_file_of_another_digest_or_reference_is_refused(tmp_path):
-    path = tmp_path / "frame.jsonl"
-    path.write_text(json.dumps({"record": "header", "reference": "R1"}) + "\n")
-    with pytest.raises(d.Refusal, match="not the one named"):
-        d.read_frame(path, "0" * 64)
-    with pytest.raises(d.Refusal, match="not one this reference wrote"):
-        d.read_frame(path, hashlib.sha256(path.read_bytes()).hexdigest())
+ROW_MEMBERS = {"section", "epoch_id", "jd_tdb", "jd_tdb_bits", "target", "value", "value_bits"}
+INPUTS = {m for name in d.INPUT_ORDER for m in (name, f"{name}_bits")}
+
+
+def test_the_record_carries_the_inputs_once_on_the_first_section_and_a_disc_by_its_pattern(tmp_path):
+    sp = FakeToolkit(_far(**{"5": [5.0 * AU, 10.0, 0.0], "301": [0.0, 0.0, 10.0 * AU]}))  # only Mars bc behind Jupiter
+    jd = 2460000.5
+    elements = d.geometry([(301, jd), (4, jd)], Path("k"), CONSTS, sp)
+    proper = {k: [float(k), 0.5, 0.25] for k in range(4)}
+    rows, disc = d.records(elements, proper, {bits(jd): "e007"})
+    assert [r["section"] for r in rows] == list(d.SECTIONS)
+    carrier, *others = rows
+    assert set(carrier) == ROW_MEMBERS | INPUTS | {"deflector_states"}
+    assert all(set(r) == ROW_MEMBERS for r in others)
+    assert carrier["epoch_id"] == "e007" and carrier["target"] == 301 and carrier["value"] == [-1.0, 0.0, 0.0]
+    assert [s["deflector"] for s in carrier["deflector_states"]] == [2, 5, 6, 7, 8, 10]
+    assert set(carrier["deflector_states"][0]) == {"deflector", "state"} | {
+        m for name in d.APPLIED_ORDER for m in (name, f"{name}_bits")}
+    [entry] = disc
+    assert set(entry) == {"jd_tdb_bits", "target", "inputs", "deflector_states"} and entry["target"] == 4
+    assert set(entry["inputs"]) == INPUTS
+    occulting = [s for s in entry["deflector_states"] if s["state"] == "ray_inside_disc"]
+    assert len(occulting) == 1 and set(occulting[0]) == {"deflector", "state"} | {
+        m for name in d.DISC_ORDER for m in (name, f"{name}_bits")}
+    assert all(set(s) == {"deflector", "state"} for s in entry["deflector_states"] if s is not occulting[0])
 
 
 # --------------------------------------------------------------------------------------
 # End to end, where everything is named
 # --------------------------------------------------------------------------------------
-
-
-def _frame_file(tmp_path, jds):
-    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-    rows = [{"record": "header", "reference": "R7", "title": "a frame"}]
-    for k, jd in enumerate(jds):
-        base = {"epoch_id": f"e{k:03d}", "jd_tdb_bits": bits(jd)}
-        rows.append({"section": "bias_precession_nutation", **base, "value_bits": [bits(x) for x in identity]})
-        rows.append({"section": "true_obliquity", **base, "value_bits": bits(0.4090928)})
-    path = tmp_path / "frame.jsonl"
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.fixture
@@ -126,24 +313,27 @@ def everything(monkeypatch, tmp_path):
     return names, kernel
 
 
-def test_a_short_run_writes_three_legs_and_keeps_the_own_system_rule(everything, tmp_path):
+def test_a_short_run_writes_three_changes_per_element_and_keeps_the_own_system_rule(everything, tmp_path):
     names, kernel = everything
-    frame, digest = _frame_file(tmp_path, [2451545.0, 2460000.5])
-    d.main(["--kernel", str(kernel), "--gm", names["R7_NAIF_GM"], "--radii", names["R7_NAIF_RADII"], "--frame",
-            str(frame), "--frame-sha256", digest, "--sofa-build", names["R7_SOFA_BUILD"], "--sofa-source",
+    values, digest = _values_file(tmp_path, [2451545.0, 2460000.5])
+    d.main(["--kernel", str(kernel), "--gm", names["R7_NAIF_GM"], "--radii", names["R7_NAIF_RADII"], "--instants",
+            str(values), "--instants-sha256", digest, "--sofa-build", names["R7_SOFA_BUILD"], "--sofa-source",
             names["R7_SOFA_SOURCE"], "--out", str(tmp_path / "out")])
     lines = [json.loads(x) for x in (tmp_path / "out" / d.VALUES_PATH).read_text().splitlines()]
     header, rows = lines[0], lines[1:]
-    assert header["reference"] == "R7" and "budget_row" not in header
-    assert len(rows) == 2 * len(d.TARGETS)
+    assert header["reference"] == "R7" and "budget_row" not in header and isinstance(header["notes"], str)
+    assert header["oracle"]["legs"] == {"dlim_bits": "3bc79ca10c924223", "sun_distance_far_au_bits": "46293e5939a08cea",
+                                        "sun_distance_control_au_bits": "4c63e9e4e4c2f344"}
+    assert set(header["oracle"]["geometry"]) == {"toolkit", "binding", "kernel", "text_kernels"}
+    assert set(header["oracle"]["geometry"]["kernel"]) == {"dataset", "sha256", "profile"}
+    assert [c["deflector"] for c in header["deflector_constants"]] == [2, 5, 6, 7, 8, 10]
+    assert len(rows) + 3 * len(header["inside_disc"]) == 3 * 2 * len(d.TARGETS)
     for row in rows:
-        states = {x["deflector"]: x["state"] for x in row["deflectors"]}
-        if row["target"] == "sun":
-            assert states["sun"] == "not_applicable_own_system"
-        if row["target"] == "venus":
-            assert states["venus_barycentre"] == "not_applicable_own_system"
-        if row["section"] == "deflection":
-            assert 1e-8 < abs(row["potential_term_arcsec"]) < 1e-5  # present; the library states about 0.4 µas
-            assert row["delta_longitude_as_called_arcsec_bits"] == bits(row["delta_longitude_as_called_arcsec"])
-            assert row["order_applied"] == [x["deflector"] for x in sorted(
-                (x for x in row["deflectors"] if x["state"] == "applied"), key=lambda x: -x["em_au"])]
+        if row["section"] != d.CARRIER:
+            continue
+        states = {x["deflector"]: x["state"] for x in row["deflector_states"]}
+        if row["target"] == 10:
+            assert states[10] == "not_applicable_own_system"
+        if row["target"] == 299:
+            assert states[2] == "not_applicable_own_system"
+        assert all(math.isfinite(v) for v in row["value"]) and any(v != 0.0 for v in row["value"])

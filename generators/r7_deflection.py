@@ -1,37 +1,46 @@
-"""R7 — light deflection by the IAU SOFA library for a source at a finite distance, as a change of longitude of date.
+"""R7 — the change light deflection by the IAU SOFA library makes to an apparent direction, for a source at a finite
+distance: three change vectors per element.
 
-At each instant of the frame-of-date file named by its digest and for each of ten solar-system targets, the
+At each instant of a geocentric values file named by its digest, and for each of ten solar-system targets, the
 geocentric direction to the target, light-time corrected, is handed to the library's finite-distance deflection
-routine (``iauLd``) once per applicable deflector and then to its aberration routine (``iauAb``); and, beside it,
-the same direction to ``iauAb`` alone. Both proper directions are taken into the true equator and equinox of date
-and onto the ecliptic of date with that file's own matrix and true obliquity, and the difference of the two
-longitudes is written down with its bits — the change the deflection makes, through aberration, in the order
-deflection then aberration.
+routine (``iauLd``) once per applied deflector, in decreasing distance from the observer; the direction that comes
+back is normalised here; and the library's aberration routine (``iauAb``) is called four times — on that normalised
+direction with the true Sun-observer distance, and on the undeflected direction with the Sun at ``1e30`` au, at the
+true distance and at ``1e60`` au. Three changes are written per element, each one IEEE subtraction per component of
+two of those four returned directions:
+
+* ``change_s3_with_s4_w``          ``iauAb(unit(deflected), true) - iauAb(p, 1e30 au)``
+* ``change_s3_as_called``          ``iauAb(unit(deflected), true) - iauAb(p, true)``
+* ``change_s3_with_s4_w_control``  ``iauAb(unit(deflected), true) - iauAb(p, 1e60 au)``
 
 * ⭐ **Which routine**: ``iauLd``, the one the library's own published cookbook describes as *"valid for solar-system
-  targets as well as distant objects, which is not strictly true for either iauLdsun or iauLdn"* — it takes the
-  body-to-source direction separately. ``iauLdn`` is documented *"For a star"*. ⛔ No source file of the library is
-  read by this program; the documents are quoted in the header with their pages.
-* ⭐ **The geometry is declared, never the library's choice**: the observer is the geocentre; the target's position
-  is its light-time-corrected one (the SPICE Toolkit's converged Newtonian correction on the pinned short-span
-  kernel); each deflector is read at its closest-approach epoch — the instant ``t - s*/c``, with ``s*`` the distance
-  along the ray from the observer to the foot of the perpendicular from the deflector at ``t``, held to ``[0, the
-  ray's length]``; the deflectors are the Sun and the Venus, Jupiter, Saturn, Uranus and Neptune system barycentres,
-  with their system GMs from the pinned planetary-constants file; ⛔ **a body never deflects light from its own
-  system** (the Sun's from the Sun, Venus's from the Venus barycentre, and each outer barycentre's from itself);
-  and ⛔ **a ray passing inside a deflector's equatorial radius, between the observer and the target, is recorded as
-  such and nothing is computed for it**.
-* ⭐ **The Sun's potential, stated**: the library's aberration routine adds the gravitational potential term of the
-  Sun through its Sun-observer distance argument (its documentation's words in the header). So three legs are
-  written: deflection on; deflection off as the routine is called; and deflection off with that distance handed as
-  ``1e300`` au — ⚠ an input outside the routine's physical domain, used only to separate the term — and the two
-  longitude differences that follow from them.
+  targets as well as distant objects, which is not strictly true for either iauLdsun or iauLdn"*. ⛔ No source file
+  of the library is read by this program; the documents are quoted in the header with their pages.
+* ⭐ **The arithmetic here is declared and is this program's own**, never a routine of the library: the norm
+  ``sqrt((x*x + y*y) + z*z)`` and one division per component; one subtraction per component for each change; the
+  observer's velocity in units of ``c``, its reciprocal Lorentz factor, each deflector's mass ratio and its two unit
+  directions. The native driver does no arithmetic at all: it calls the two routines and writes back what they
+  return, so its compiler's contraction of multiply-adds cannot reach any number but the library's own.
+* ⭐ **The geometry is declared, never the library's choice**: the observer is the geocentre; the target's position is
+  its light-time-corrected one (the SPICE Toolkit's converged Newtonian correction on the pinned short-span kernel);
+  each deflector is read at its closest-approach epoch, ``jd_tdb - s*/c`` as a TDB Julian date, with ``s*`` the
+  distance along the ray from the observer to the foot of the perpendicular from the deflector at the instant, held
+  to ``[0, the ray's length]`` — that Julian date is the one recorded and the one read; the deflectors are the Sun and
+  the Venus, Jupiter, Saturn, Uranus and Neptune system barycentres, with their system GMs and equatorial radii from
+  the two pinned constants files; ⛔ **a body never deflects light from its own system**; and ⛔ **a ray passing inside
+  a deflector's equatorial radius, between the observer and the target, makes a disc element**: the occulting
+  deflector is recorded with its geometry, every other deflector ``not_computed``, and no routine is called for it.
+* ⭐ **The elements are the values file's own**: its ``state_lt_s`` rows, target by target, instants ascending, in the
+  order the file holds them; ``epoch_id`` numbers the instants ascending.
+* ⛔ **No direction is written** — no leg's output, no of-date longitude: only the three changes, each element's
+  inputs and per-deflector states once (on its ``change_s3_with_s4_w`` row, or on its ``inside_disc`` entry), and
+  the constants every element was computed with.
 * ⛔ **No band, no verdict.** Every section is ``reference_only``; no budget row.
 * ⛔ **Recorder, never explainer.**
 
 Usage:
     python generators/r7_deflection.py --kernel de440s.bsp --gm gm_de440.tpc --radii pck00011.tpc \\
-        --frame R7_FILE --frame-sha256 HEX --sofa-build DIR --sofa-source DIR --out DIR
+        --instants VALUES.jsonl --instants-sha256 HEX --sofa-build DIR --sofa-source DIR --out DIR
 """
 
 from __future__ import annotations
@@ -53,15 +62,17 @@ for _path in (str(HERE.parent / "src"), str(HERE)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from saakshi.fixture import Header, bits, describe_reserved_names, write_jsonl  # noqa: E402
-from saakshi.kernels import oracle_identity, verify  # noqa: E402
+from saakshi.fixture import Header, bits, describe_reserved_names, patterned, write_jsonl  # noqa: E402
+from saakshi.kernels import verify  # noqa: E402
 from saakshi.provenance import generator_for, host_record, today  # noqa: E402
 
 import r7_frame_of_date as frame  # noqa: E402
 
 SCRIPT = "generators/r7_deflection.py"
 DRIVER_SOURCE = HERE / "native" / "deflection_legs.c"
+DRIVER_VERSION = "V deflection_legs 2"
 VALUES_PATH = "standards/r7-deflection.jsonl"
+DISTRIBUTION_FILE = "sofa_c-20231011.tar.gz"
 
 GM_FILE_SHA256 = "924ddf4fb9ead9fe8a1aa55780bcabde40b09d00065d58226e24b68d8092f140"
 RADII_FILE_SHA256 = "3dff7b1dbeceaa01f25467767d3fa25816051c85d162d1edf04acb310ee28bb1"
@@ -71,48 +82,85 @@ AU_KM = 149_597_870.7
 SECONDS_PER_DAY = 86_400.0
 C_KM_PER_DAY = C_KM_S * SECONDS_PER_DAY
 J2000 = 2451545.0
-ARCSEC_PER_RADIAN = 648_000.0 / math.pi
-S_FAR = 1.0e300
+#: ⭐ The chosen arguments, ⛔ from no kernel: the deflection limiter, and the two far Sun distances.
 DLIM = 1.0e-20
+SUN_FAR_AU = 1.0e30
+SUN_CONTROL_AU = 1.0e60
 
-TARGETS: tuple[tuple[int, str], ...] = (
-    (10, "sun"), (301, "moon"), (199, "mercury"), (299, "venus"), (4, "mars_barycentre"),
-    (5, "jupiter_barycentre"), (6, "saturn_barycentre"), (7, "uranus_barycentre"), (8, "neptune_barycentre"),
-    (9, "pluto_barycentre"),
-)
-#: The deflectors, body id ascending, each with the body its radius is read for and the ids of its own system.
+#: The targets, NAIF codes, in the order the values file holds them.
+TARGETS: tuple[int, ...] = (10, 301, 199, 299, 4, 5, 6, 7, 8, 9)
+#: The deflectors, NAIF ascending, each with the body its radius is read for and the codes of its own system.
 DEFLECTORS: tuple[dict[str, Any], ...] = (
-    {"id": 2, "name": "venus_barycentre", "radius_of": 299, "system": (2, 299)},
-    {"id": 5, "name": "jupiter_barycentre", "radius_of": 599, "system": (5,)},
-    {"id": 6, "name": "saturn_barycentre", "radius_of": 699, "system": (6,)},
-    {"id": 7, "name": "uranus_barycentre", "radius_of": 799, "system": (7,)},
-    {"id": 8, "name": "neptune_barycentre", "radius_of": 899, "system": (8,)},
-    {"id": 10, "name": "sun", "radius_of": 10, "system": (10,)},
+    {"id": 2, "radius_of": 299, "system": (2, 299)},
+    {"id": 5, "radius_of": 599, "system": (5,)},
+    {"id": 6, "radius_of": 699, "system": (6,)},
+    {"id": 7, "radius_of": 799, "system": (7,)},
+    {"id": 8, "radius_of": 899, "system": (8,)},
+    {"id": 10, "radius_of": 10, "system": (10,)},
 )
+SUN = 10
+
+#: The three sections, each named for the change it holds, with the routine token its reader compares exactly.
+ROUTINES: dict[str, str] = {
+    "change_s3_with_s4_w": "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=1e30au)",
+    "change_s3_as_called": "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=true)",
+    "change_s3_with_s4_w_control": "iauAb(unit(iauLd*(p)),sun=true)-iauAb(p,sun=1e60au)",
+}
+SECTIONS: tuple[str, ...] = tuple(ROUTINES)
+#: The section whose rows carry each change element's inputs and per-deflector states.
+CARRIER = SECTIONS[0]
 
 DOCUMENTS: tuple[dict[str, str], ...] = (
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 11 (section 4.3)",
+    {"routine": "iauAb", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 29 (iauAb, GIVEN)",
+     "words": "pnat double natural direction to the source (unit vector); v double[3] v: observer barycentric "
+              "velocity in units of c; s double distance between the Sun and the observer (au); bm1 double "
+              "(1 − |v|²))^(1/2): reciprocal of Lorenz factor"},
+    {"routine": "iauAb", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 29 (iauAb, Note 1)",
+     "words": "The gravitational potential term from Eq. (7) in Klioner (2003) is added, taking into account only "
+              "the Sun's contribution. This has a maximum effect of about 0.4 µas."},
+    {"routine": "iauLd", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 11 (section 4.3)",
      "words": "The function iauLd is quite general. ... Its arguments include (among other things) the mass of the "
               "body and full details of the geometrical arrangement. The latter means the function is valid for "
               "solar-system targets as well as distant objects, which is not strictly true for either iauLdsun or "
               "iauLdn."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 83 (iauLdn)",
-     "words": "For a star, apply light deflection by multiple solar-system bodies, as part of transforming "
-              "coordinate direction into natural direction."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 83 (iauLdn, Note 5)",
-     "words": "If a different treatment is preferred, the user has the option of instead using the iauLd function. "
-              "Similarly, iauLd can be used for cases where the source is nearby, not a star."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 82 (iauLd, Note 3)",
+    {"routine": "iauLd", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 82 (iauLd, Note 3)",
      "words": "The barycentric position of the deflecting body should ideally correspond to the time of closest "
               "approach of the light ray to the body."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 82 (iauLd, Note 7)",
+    {"routine": "iauLd", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 82 (iauLd, Note 7)",
      "words": "To accumulate total light deflection taking into account the contributions from several bodies, call "
               "the present routine for each body in succession, in decreasing order of distance from the observer."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 29 (iauAb, Note 1)",
-     "words": "The gravitational potential term from Eq. (7) in Klioner (2003) is added, taking into account only "
-              "the Sun's contribution. This has a maximum effect of about 0.4 µas."},
-    {"file": "doc/sofa_ast_c.pdf", "page": "printed p. 2 (Figure 1)",
+    {"routine": "iauLdn", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 83 (iauLdn)",
+     "words": "For a star, apply light deflection by multiple solar-system bodies, as part of transforming "
+              "coordinate direction into natural direction."},
+    {"routine": "iauLdn", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 83 (iauLdn, Note 5)",
+     "words": "If a different treatment is preferred, the user has the option of instead using the iauLd function. "
+              "Similarly, iauLd can be used for cases where the source is nearby, not a star."},
+    {"routine": "iauLd, iauAb", "file": "doc/sofa_ast_c.pdf", "page": "printed p. 2 (Figure 1)",
      "words": "astrometric [ α, δ ] → light deflection → aberration → GCRS [ α, δ ]"},
+)
+
+NOTES = (
+    "The observer is the geocentre (NAIF 399): its barycentric position and velocity at the instant, frame J2000 of "
+    "the SPICE Toolkit, on the short-span kernel named in oracle.geometry. The target's position is light-time "
+    "corrected by the toolkit's converged Newtonian correction (CN), observer 399; p is its unit direction and "
+    "light_time_s the light time the toolkit returned. The Sun-observer distance is the geometric one at the "
+    "instant, in au of 149597870.7 km. observer_velocity_c is the velocity divided by c = 299792.458 km/s per "
+    "component, and reciprocal_lorentz_factor is sqrt(1 - ((vx*vx + vy*vy) + vz*vz)). "
+    "Deflectors: the Sun (10) and the Venus, Jupiter, Saturn, Uranus and Neptune system barycentres (2, 5, 6, 7, 8). "
+    "Own-system rule: a deflector is not applied to a target in its own system - Sun {10}; Venus {2, 299}; "
+    "Jupiter {5}; Saturn {6}; Uranus {7}; Neptune {8}. Each other deflector is read at its closest-approach epoch, "
+    "the TDB Julian date jd_tdb - s*/(c in km/day), s* = dot(x_A(t) - x_o, -k) held to [0, |x_o - x_s|], k the unit "
+    "vector source -> observer, x_A(t) the deflector at the instant: closest_approach_jd_tdb is that Julian date, "
+    "and the deflector's position read there is the one every member of its entry was computed from. "
+    "Disc test, at that position: s_ca = dot(x_A - x_o, -k), b = |(x_A - x_o) x k|; the ray is inside the disc when "
+    "0 < s_ca < |x_o - x_s| and b < the deflector's equatorial radius. An element with a ray inside a disc is an "
+    "inside_disc entry: the occulting deflector with its geometry, every other deflector not_computed, no routine "
+    "called. Otherwise: mass_ratio = GM_A / GM_Sun (system GMs, as the toolkit parsed the constants file); "
+    "q = unit(x_s - x_A); e = unit(x_o - x_A); em_au = |x_o - x_A| / au. iauLd is called once per applied deflector "
+    "in decreasing em_au, with dlim = oracle.legs.dlim_bits; its result is normalised here, n = sqrt((x*x + y*y) + "
+    "z*z) and one division per component; iauAb is called on it at the true Sun distance, and on p at 1e30 au, at "
+    "the true distance and at 1e60 au; each change is one IEEE subtraction per component, in the order the routine "
+    "tokens state. unit() everywhere is that same normalisation. No leg's direction is recorded."
 )
 
 
@@ -121,16 +169,17 @@ class Refusal(Exception):
 
 
 def unit(x: Sequence[float]) -> list[float]:
-    n = math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
+    """⭐ The declared normalisation: ``sqrt((x*x + y*y) + z*z)``, then one division per component."""
+    n = math.sqrt((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2])
     return [x[0] / n, x[1] / n, x[2] / n]
 
 
 def norm(x: Sequence[float]) -> float:
-    return math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
+    return math.sqrt((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2])
 
 
 def dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    return (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
 
 
 def cross(a: Sequence[float], b: Sequence[float]) -> list[float]:
@@ -175,19 +224,9 @@ def applicable(target: int, deflector: dict[str, Any]) -> bool:
     return target not in deflector["system"]
 
 
-def longitude_of_date(direction: Sequence[float], npb: Sequence[float], true_obliquity: float) -> float:
-    """``u = NPB s`` (row-major), ``e = R1(eps) u``, ``lambda = atan2(e_y, e_x)`` in ``[0, 2 pi)``."""
-    u = [npb[3 * i] * direction[0] + npb[3 * i + 1] * direction[1] + npb[3 * i + 2] * direction[2] for i in range(3)]
-    c, s = math.cos(true_obliquity), math.sin(true_obliquity)
-    ey = c * u[1] + s * u[2]
-    ex = u[0]
-    lam = math.atan2(ey, ex)
-    return lam + 2.0 * math.pi if lam < 0.0 else lam
-
-
-def wrapped_arcsec(a: float, b: float) -> float:
-    d = math.remainder(a - b, 2.0 * math.pi)
-    return d * ARCSEC_PER_RADIAN
+def change(minuend: Sequence[float], subtrahend: Sequence[float]) -> list[float]:
+    """⭐ One IEEE subtraction per component."""
+    return [minuend[0] - subtrahend[0], minuend[1] - subtrahend[1], minuend[2] - subtrahend[2]]
 
 
 # ======================================================================================
@@ -195,28 +234,46 @@ def wrapped_arcsec(a: float, b: float) -> float:
 # ======================================================================================
 
 
-def read_frame(path: Path, expected: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Per instant: the TDB, the matrix and the true obliquity, from the frame-of-date file by its digest."""
+def read_elements(path: Path, expected: str) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
+    """The values file's ``state_lt_s`` elements ``(target, jd_tdb)`` in its own order, by its digest.
+
+    ⛔ Refused unless the file is the one named, every ``jd_tdb`` is its pattern's number, no element repeats, and the
+    elements are every target of :data:`TARGETS` at every instant, target by target in that order, instants ascending.
+    Returns the elements, the ``epoch_id`` of each instant's pattern (``e000`` ... ascending), and the source.
+    """
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise Refusal("the frame-of-date file is not the one named")
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise Refusal(f"the values file's sha256 is {actual}, not {expected}")
     lines = data.decode("utf-8").splitlines()
     header = json.loads(lines[0])
-    if header.get("reference") != "R7":
-        raise Refusal("the frame-of-date file is not one this reference wrote")
-    by: dict[str, dict[str, Any]] = {}
-    for line in lines[1:]:
+    if header.get("reference") != "R1":
+        raise Refusal("the values file is not a geocentric values file of R1")
+    elements: list[tuple[int, float]] = []
+    seen: set[tuple[int, str]] = set()
+    for number, line in enumerate(lines[1:], start=2):
         row = json.loads(line)
-        slot = by.setdefault(row["epoch_id"], {"epoch_id": row["epoch_id"], "jd_tdb_bits": row["jd_tdb_bits"]})
-        if row["section"] == "bias_precession_nutation":
-            slot["npb"] = [value_of(v) for v in row["value_bits"]]
-        elif row["section"] == "true_obliquity":
-            slot["true_obliquity"] = value_of(row["value_bits"])
-    instants = [by[k] for k in sorted(by)]
-    for slot in instants:
-        if "npb" not in slot or "true_obliquity" not in slot:
-            raise Refusal(f"{slot['epoch_id']}: the frame-of-date file lacks its matrix or its true obliquity")
-    return instants, {"sha256": expected, "title": header.get("title"), "generator": header.get("generator")}
+        if row.get("section") != "state_lt_s":
+            continue
+        jd, pattern, target = row.get("jd_tdb"), row.get("jd_tdb_bits"), row.get("target")
+        if not isinstance(jd, float) or bits(jd) != pattern:
+            raise Refusal(f"line {number}: jd_tdb and its pattern are different numbers")
+        if not isinstance(target, int) or isinstance(target, bool):
+            raise Refusal(f"line {number}: the target is not an integer NAIF code")
+        if (target, pattern) in seen:
+            raise Refusal(f"line {number}: the element ({target}, {pattern}) is repeated")
+        seen.add((target, pattern))
+        elements.append((target, jd))
+    instants = sorted({jd for _, jd in elements})
+    if elements != [(t, jd) for t in TARGETS for jd in instants]:
+        raise Refusal(f"the values file's state_lt_s rows are not every target of {list(TARGETS)} at each of its "
+                      "instants, target by target in that order, instants ascending")
+    epoch_ids = {bits(jd): f"e{k:03d}" for k, jd in enumerate(instants)}
+    gen = header.get("generator", {})
+    source = {"file_sha256": actual, "count": len(instants),
+              "produced_by": (f"{gen.get('repo')} {gen.get('script')} at {gen.get('commit')}: the instants of the "
+                              "state_lt_s rows of the geocentric values file it wrote, read by that file's digest")}
+    return elements, epoch_ids, source
 
 
 def constants(gm_file: Path, radii_file: Path, sp) -> dict[int, dict[str, float]]:
@@ -231,73 +288,70 @@ def constants(gm_file: Path, radii_file: Path, sp) -> dict[int, dict[str, float]
         gm = float(sp.bodvcd(d["id"], "GM", 1)[1][0])
         radius = float(sp.bodvcd(d["radius_of"], "RADII", 3)[1][0])
         out[d["id"]] = {"gm_km3_s2": gm, "equatorial_radius_km": radius}
-    out["sun_gm"] = {"gm_km3_s2": out[10]["gm_km3_s2"]}
     return out
 
 
-def cases(instants: list[dict[str, Any]], kernel: Path, consts: dict, sp) -> tuple[list[dict[str, Any]], list[str]]:
-    """Every (instant, target): its legs' inputs, or its occultation. And the driver's input lines."""
+def et_of(jd: float) -> float:
+    """TDB seconds past J2000 of a TDB Julian date — the one conversion every read here takes."""
+    return (jd - J2000) * SECONDS_PER_DAY
+
+
+def geometry(elements: list[tuple[int, float]], kernel: Path, consts: dict, sp) -> list[dict[str, Any]]:
+    """Per element: its inputs, and either its applied deflectors in the order ``iauLd`` takes them, or its disc."""
     sp.furnsh(str(kernel))
-    out, lines = [], []
-    for slot in instants:
-        jd = value_of(slot["jd_tdb_bits"])
-        et = (jd - J2000) * SECONDS_PER_DAY
-        state_o, _ = sp.spkezr("399", et, "J2000", "NONE", "0")
-        x_o, v_o = [float(x) for x in state_o[:3]], [float(x) for x in state_o[3:]]
-        sun, _ = sp.spkpos("10", et, "J2000", "NONE", "0")
-        s_au = norm(sub(x_o, [float(x) for x in sun])) / AU_KM
-        v = [x / C_KM_S for x in v_o]
-        bm1 = math.sqrt(1.0 - dot(v, v))
-        for target, name in TARGETS:
-            r, lt = sp.spkpos(str(target), et, "J2000", "CN", "399")
-            r = [float(x) for x in r]
-            x_s = [x_o[i] + r[i] for i in range(3)]
-            k = unit(sub(x_o, x_s))
-            length = norm(r)
-            p = unit(r)
-            record: dict[str, Any] = {"epoch_id": slot["epoch_id"], "jd_tdb_bits": slot["jd_tdb_bits"],
-                                      "target": name, "target_id": target, "light_time_s": float(lt),
-                                      "deflectors": [], "slot": slot}
-            applied, occulted = [], []
-            for d in DEFLECTORS:
-                entry: dict[str, Any] = {"deflector": d["name"], "deflector_id": d["id"]}
-                if not applicable(target, d):
-                    entry["state"] = "not_applicable_own_system"
-                    record["deflectors"].append(entry)
-                    continue
-                x_a0 = [float(x) for x in sp.spkpos(str(d["id"]), et, "J2000", "NONE", "0")[0]]
-                s_star = closest_approach(x_a0, x_o, k, length)
-                tau_days = s_star / C_KM_PER_DAY
-                x_a = [float(x) for x in sp.spkpos(str(d["id"]), et - tau_days * SECONDS_PER_DAY, "J2000", "NONE",
-                                                   "0")[0]]
-                radius = consts[d["id"]]["equatorial_radius_km"]
-                inside, s_ca, b = inside_disc(x_a, x_o, k, length, radius)
-                entry.update({"closest_approach_days_before": tau_days, "s_ca_km": s_ca, "b_km": b,
-                              "equatorial_radius_km": radius})
-                if inside:
-                    entry["state"] = "ray_inside_disc"
-                    occulted.append(d["name"])
-                else:
-                    entry["state"] = "applied"
-                    em_au = norm(sub(x_o, x_a)) / AU_KM
-                    entry["em_au"] = em_au
-                    applied.append((em_au, d, unit(sub(x_s, x_a)), unit(sub(x_o, x_a))))
-                record["deflectors"].append(entry)
-            record["occulted_by"] = occulted
-            if not occulted:
-                applied.sort(key=lambda t: -t[0])  # ⭐ decreasing distance from the observer (the routine's note)
-                record["order_applied"] = [d["name"] for _em, d, _q, _e in applied]
-                case_id = len(lines)  # ⭐ the cases sent, numbered 0 .. n-1; an occulted record sends none
-                fields = ["C", str(case_id), *(bits(x) for x in p), *(bits(x) for x in v), bits(s_au), bits(bm1),
-                          str(len(applied))]
-                for em_au, d, q, e in applied:
-                    bm = consts[d["id"]]["gm_km3_s2"] / consts["sun_gm"]["gm_km3_s2"]
-                    fields += [bits(bm), *(bits(x) for x in q), *(bits(x) for x in e), bits(em_au), bits(DLIM)]
-                lines.append(" ".join(fields))
-                record["inputs"] = {"p": p, "v": v, "s_au": s_au, "bm1": bm1}
-                record["case"] = case_id
-            out.append(record)
-    return out, lines
+    observers: dict[float, dict[str, Any]] = {}
+    out = []
+    for target, jd in elements:
+        et = et_of(jd)
+        if jd not in observers:
+            state_o, _ = sp.spkezr("399", et, "J2000", "NONE", "0")
+            x_o, v_o = [float(x) for x in state_o[:3]], [float(x) for x in state_o[3:]]
+            sun, _ = sp.spkpos("10", et, "J2000", "NONE", "0")
+            v = [x / C_KM_S for x in v_o]
+            observers[jd] = {"x_o": x_o, "v_o": v_o, "v": v, "bm1": math.sqrt(1.0 - dot(v, v)),
+                             "s_au": norm(sub(x_o, [float(x) for x in sun])) / AU_KM}
+        o = observers[jd]
+        x_o = o["x_o"]
+        r, lt = sp.spkpos(str(target), et, "J2000", "CN", "399")
+        r = [float(x) for x in r]
+        x_s = [x_o[i] + r[i] for i in range(3)]
+        k = unit(sub(x_o, x_s))
+        length = norm(r)
+        p = unit(r)
+        inputs = {"observer_position_km": x_o, "observer_velocity_km_s": o["v_o"], "observer_velocity_c": o["v"],
+                  "reciprocal_lorentz_factor": o["bm1"], "p": p, "sun_distance_au": o["s_au"],
+                  "light_time_s": float(lt)}
+        states, applied, occulting = [], [], []
+        for d in DEFLECTORS:
+            if not applicable(target, d):
+                states.append({"deflector": d["id"], "state": "not_applicable_own_system"})
+                continue
+            x_a0 = [float(x) for x in sp.spkpos(str(d["id"]), et, "J2000", "NONE", "0")[0]]
+            s_star = closest_approach(x_a0, x_o, k, length)
+            jd_ca = jd - s_star / C_KM_PER_DAY  # ⭐ the epoch as a TDB Julian date: the one recorded and the one read
+            x_a = [float(x) for x in sp.spkpos(str(d["id"]), et_of(jd_ca), "J2000", "NONE", "0")[0]]
+            radius = consts[d["id"]]["equatorial_radius_km"]
+            inside, s_ca, b = inside_disc(x_a, x_o, k, length, radius)
+            em_au = norm(sub(x_o, x_a)) / AU_KM
+            entry = {"deflector": d["id"], "state": "ray_inside_disc" if inside else "applied",
+                     "mass_ratio": consts[d["id"]]["gm_km3_s2"] / consts[SUN]["gm_km3_s2"],
+                     "q": unit(sub(x_s, x_a)), "e": unit(sub(x_o, x_a)), "em_au": em_au,
+                     "closest_approach_jd_tdb": jd_ca, "s_ca_km": s_ca, "b_km": b, "equatorial_radius_km": radius}
+            states.append(entry)
+            (occulting if inside else applied).append(entry)
+        if len(occulting) > 1:
+            raise Refusal(f"target {target} at {bits(jd)}: the ray is inside {len(occulting)} discs; the record names "
+                          "exactly one occulting deflector")
+        if occulting:
+            # ⛔ A disc element: the occulting deflector with its geometry, every other not_computed, nothing called.
+            states = [s if s is occulting[0] else {"deflector": s["deflector"], "state": "not_computed"}
+                      for s in states]
+            out.append({"target": target, "jd": jd, "inputs": inputs, "states": states, "disc": True})
+            continue
+        # ⭐ Decreasing distance from the observer (the routine's own note); a stable sort keeps NAIF order at a tie.
+        order = sorted(applied, key=lambda s: -s["em_au"])
+        out.append({"target": target, "jd": jd, "inputs": inputs, "states": states, "disc": False, "order": order})
+    return out
 
 
 # ======================================================================================
@@ -312,76 +366,118 @@ def build_driver(build: Path, source: Path, work: Path) -> tuple[Path, dict[str,
                           capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise Refusal(f"the driver did not build: {done.stderr[-600:]}")
+    compiler = subprocess.run(["cc", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+    target = subprocess.run(["cc", "-dumpmachine"], capture_output=True, text=True, check=True).stdout.strip()
     return binary, {"source": {"path": "generators/native/deflection_legs.c",
                                "sha256": hashlib.sha256(DRIVER_SOURCE.read_bytes()).hexdigest()},
-                    "cflags": list(frame.DRIVER_CFLAGS),
-                    "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+                    "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    "compiler": compiler, "target": target, "cflags": list(frame.DRIVER_CFLAGS)}
 
 
-def run_driver(binary: Path, lines: list[str]) -> dict[int, dict[str, list[float]]]:
+def run_driver(binary: Path, lines: list[str], answer: str) -> dict[int, list[float]]:
+    """One fresh child for all the requests; every request answered once, by a line of the expected kind."""
     done = subprocess.run([str(binary)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=False,
                           timeout=600)
     out = done.stdout.splitlines()
-    if done.returncode != 0 or not out or out[0] != "V deflection_legs 1":
+    if done.returncode != 0 or not out or out[0] != DRIVER_VERSION:
         raise Refusal(f"the driver stopped (exit {done.returncode}): {(out[-1] if out else done.stderr)[:200]}")
-    answers = {}
+    answers: dict[int, list[float]] = {}
     for line in out[1:]:
         parts = line.split()
-        if parts[0] != "L" or len(parts) != 2 + 12:
+        if len(parts) != 5 or parts[0] != answer or int(parts[1]) in answers:
             raise Refusal(f"the driver answered {line[:60]!r}")
-        v = [value_of(h) for h in parts[2:]]
-        answers[int(parts[1])] = {"natural": v[0:3], "proper_on": v[3:6], "proper_off": v[6:9],
-                                  "proper_off_far": v[9:12]}
+        answers[int(parts[1])] = [value_of(h) for h in parts[2:]]
     if sorted(answers) != list(range(len(lines))):
-        raise Refusal(f"{len(answers)} answers for {len(lines)} cases")
+        raise Refusal(f"{len(answers)} answers for {len(lines)} requests")
     return answers
 
 
-def vec(name: str, x: Sequence[float]) -> dict[str, Any]:
-    return {name: list(x), f"{name}_bits": [bits(v) for v in x]}
+def deflect_requests(elements: list[dict[str, Any]]) -> list[str]:
+    """``iauLd`` in succession over each change element's applied deflectors, in the order taken."""
+    lines = []
+    for el in elements:
+        fields = ["D", str(len(lines)), *(bits(x) for x in el["inputs"]["p"]), str(len(el["order"]))]
+        for s in el["order"]:
+            fields += [bits(s["mass_ratio"]), *(bits(x) for x in s["q"]), *(bits(x) for x in s["e"]),
+                       bits(s["em_au"]), bits(DLIM)]
+        lines.append(" ".join(fields))
+    return lines
 
 
-def scalar(name: str, x: float) -> dict[str, Any]:
-    return {name: x, f"{name}_bits": bits(x)}
+def aberrate_requests(elements: list[dict[str, Any]], deflected: dict[int, list[float]]) -> list[str]:
+    """Four ``iauAb`` calls per change element: (unit(deflected), true), (p, 1e30), (p, true), (p, 1e60)."""
+    lines = []
+    for i, el in enumerate(elements):
+        x = el["inputs"]
+        v, s, bm1 = [bits(c) for c in x["observer_velocity_c"]], x["sun_distance_au"], x["reciprocal_lorentz_factor"]
+        for direction, distance in ((unit(deflected[i]), s), (x["p"], SUN_FAR_AU), (x["p"], s),
+                                    (x["p"], SUN_CONTROL_AU)):
+            lines.append(" ".join(["A", str(len(lines)), *(bits(c) for c in direction), *v, bits(distance),
+                                   bits(bm1)]))
+    return lines
 
 
-def rows_for(records: list[dict[str, Any]], answers: dict[int, dict[str, list[float]]]) -> list[dict[str, Any]]:
-    rows = []
-    for rec in records:
-        slot = rec["slot"]
-        base = {"epoch_id": rec["epoch_id"], "jd_tdb": value_of(rec["jd_tdb_bits"]), "jd_tdb_bits": rec["jd_tdb_bits"],
-                "target": rec["target"], "target_id": rec["target_id"], **scalar("light_time_s", rec["light_time_s"]),
-                "deflectors": [{k: (v if not isinstance(v, float) else v) for k, v in d.items()}
-                               for d in rec["deflectors"]]}
-        for d in base["deflectors"]:
-            for key in [k for k in d if isinstance(d[k], float)]:
-                d[f"{key}_bits"] = bits(d[key])
-        if rec["occulted_by"]:
-            rows.append({"section": "ray_inside_disc", **base, "occulted_by": rec["occulted_by"]})
+def changes(proper: dict[int, list[float]], i: int) -> dict[str, list[float]]:
+    on, far, as_called, control = (proper[4 * i + j] for j in range(4))
+    return {"change_s3_with_s4_w": change(on, far), "change_s3_as_called": change(on, as_called),
+            "change_s3_with_s4_w_control": change(on, control)}
+
+
+# ======================================================================================
+# The record
+# ======================================================================================
+
+INPUT_ORDER = ("observer_position_km", "observer_velocity_km_s", "observer_velocity_c", "reciprocal_lorentz_factor",
+               "p", "sun_distance_au", "light_time_s")
+APPLIED_ORDER = ("mass_ratio", "q", "e", "em_au", "closest_approach_jd_tdb", "s_ca_km", "b_km", "equatorial_radius_km")
+DISC_ORDER = ("closest_approach_jd_tdb", "s_ca_km", "b_km", "em_au", "equatorial_radius_km")
+
+
+def pairs(source: dict[str, Any], names: Sequence[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in names:
+        out.update(patterned(name, source[name]))
+    return out
+
+
+def state_record(state: dict[str, Any]) -> dict[str, Any]:
+    head = {"deflector": state["deflector"], "state": state["state"]}
+    if state["state"] == "applied":
+        return {**head, **pairs(state, APPLIED_ORDER)}
+    if state["state"] == "ray_inside_disc":
+        return {**head, **pairs(state, DISC_ORDER)}
+    return head
+
+
+def records(elements: list[dict[str, Any]], proper: dict[int, list[float]], epoch_ids: dict[str, str]
+            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The rows (three per change element, in element order) and the ``inside_disc`` entries (in element order)."""
+    rows, disc = [], []
+    change_index = 0
+    for el in elements:
+        inputs = pairs(el["inputs"], INPUT_ORDER)
+        states = [state_record(s) for s in el["states"]]
+        if el["disc"]:
+            disc.append({"jd_tdb_bits": bits(el["jd"]), "target": el["target"], "inputs": inputs,
+                         "deflector_states": states})
             continue
-        a = answers[rec["case"]]
-        lam = {leg: longitude_of_date(a[f"proper_{leg}"], slot["npb"], slot["true_obliquity"])
-               for leg in ("on", "off", "off_far")}
-        rows.append({
-            "section": "deflection", **base, "order_applied": rec["order_applied"],
-            **vec("p", rec["inputs"]["p"]), **vec("observer_velocity_c", rec["inputs"]["v"]),
-            **scalar("sun_distance_au", rec["inputs"]["s_au"]), **scalar("bm1", rec["inputs"]["bm1"]),
-            **vec("natural", a["natural"]), **vec("proper_on", a["proper_on"]), **vec("proper_off", a["proper_off"]),
-            **vec("proper_off_far", a["proper_off_far"]),
-            **scalar("longitude_on", lam["on"]), **scalar("longitude_off", lam["off"]),
-            **scalar("longitude_off_far", lam["off_far"]),
-            **scalar("delta_longitude_as_called_arcsec", wrapped_arcsec(lam["on"], lam["off"])),
-            **scalar("delta_longitude_potential_in_on_leg_only_arcsec", wrapped_arcsec(lam["on"], lam["off_far"])),
-            **scalar("potential_term_arcsec", wrapped_arcsec(lam["off"], lam["off_far"])),
-        })
-    return rows
+        values = changes(proper, change_index)
+        change_index += 1
+        for section in SECTIONS:
+            row = {"section": section, "epoch_id": epoch_ids[bits(el["jd"])], **patterned("jd_tdb", el["jd"]),
+                   "target": el["target"], **patterned("value", values[section])}
+            if section == CARRIER:
+                row.update(inputs)
+                row["deflector_states"] = states
+            rows.append(row)
+    return rows, disc
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("--kernel", "--gm", "--radii", "--frame", "--sofa-build", "--sofa-source", "--out"):
+    for name in ("--kernel", "--gm", "--radii", "--instants", "--sofa-build", "--sofa-source", "--out"):
         parser.add_argument(name, required=True, type=Path)
-    parser.add_argument("--frame-sha256", required=True)
+    parser.add_argument("--instants-sha256", required=True)
     args = parser.parse_args(argv)
     import spiceypy as sp  # noqa: PLC0415
 
@@ -391,78 +487,75 @@ def main(argv: list[str] | None = None) -> int:
         raise Refusal(f"{args.out / VALUES_PATH} exists; a record is never overwritten")
     pin = verify(args.kernel)
     build = frame.read_build(args.sofa_build, args.sofa_source)
-    instants, frame_source = read_frame(args.frame, args.frame_sha256)
+    element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256)
     try:
         consts = constants(args.gm, args.radii, sp)
-        records, lines = cases(instants, args.kernel, consts, sp)
+        elements = geometry(element_keys, args.kernel, consts, sp)
     finally:
         sp.kclear()
+    changed = [el for el in elements if not el["disc"]]
     with tempfile.TemporaryDirectory() as work:
         binary, driver = build_driver(args.sofa_build, args.sofa_source, Path(work))
-        answers = run_driver(binary, lines)
-    rows = rows_for(records, answers)
-    sections = ["deflection", "ray_inside_disc"]
-    counts = {s: sum(1 for r in rows if r["section"] == s) for s in sections}
-    sections = [s for s in sections if counts[s]]
+        deflected = run_driver(binary, deflect_requests(changed), "N")
+        proper = run_driver(binary, aberrate_requests(changed, deflected), "P")
+    rows, disc = records(elements, proper, epoch_ids)
+    counts = {"change_elements": len(changed), "disc_elements": len(disc),
+              "rows_by_section": {s: sum(1 for r in rows if r["section"] == s) for s in SECTIONS}}
     header = Header(
         fixture_kind="numeric_pin",
         reference="R7",
         generator=generator,
         generated=today(),
-        title="Light deflection by the IAU SOFA library for a finite-distance source, as a change of longitude of date",
+        title="Light deflection by the IAU SOFA library for a finite-distance source: three change vectors per element",
         oracle={
-            "library": "IAU SOFA (Standards of Fundamental Astronomy), C", "release": f"SOFA-Issue {frame.RELEASE}",
-            "distribution_sha256": frame.TARBALL_SHA256, "licence_sha256": frame.LICENCE_SHA256,
-            "routines": {"deflection": "iauLd, once per applied deflector, in decreasing distance from the observer",
-                         "aberration": "iauAb"},
+            "implementation": "sofa",
+            "library": "IAU SOFA (Standards of Fundamental Astronomy), C",
+            "release": f"SOFA-Issue {frame.RELEASE}",
+            "distribution": {"file": DISTRIBUTION_FILE, "sha256": frame.TARBALL_SHA256},
+            "licence": {"sha256": frame.LICENCE_SHA256},
+            "routines": dict(ROUTINES),
+            "time_argument": {"scale": "TDB", "from": "TDB", "conversion": "none",
+                              "instants": {"file_sha256": source["file_sha256"], "produced_by": source["produced_by"]}},
+            "build": build,
+            "driver": driver,
+            "legs": {"dlim_bits": bits(DLIM), "sun_distance_far_au_bits": bits(SUN_FAR_AU),
+                     "sun_distance_control_au_bits": bits(SUN_CONTROL_AU)},
+            "geometry": {
+                "toolkit": sp.tkvrsn("TOOLKIT"),
+                "binding": f"spiceypy {sp.__version__}",
+                "kernel": {"dataset": pin.dataset, "sha256": pin.sha256, "profile": pin.profile},
+                "text_kernels": {"gm_sha256": GM_FILE_SHA256, "radii_sha256": RADII_FILE_SHA256},
+            },
             "documents": [dict(d) for d in DOCUMENTS],
-            "build": build, "driver": driver,
             "acknowledgement": ("Software Routines from the IAU SOFA Collection were used. Copyright © International "
                                 "Astronomical Union Standards of Fundamental Astronomy (http://www.iausofa.org)"),
-            "geometry": {
-                "toolkit": f"SPICE Toolkit via spiceypy {sp.tkvrsn('TOOLKIT')}",
-                "kernel": oracle_identity(args.kernel, pin),
-                "observer": "the geocentre (399), its barycentric state at the instant, frame J2000 of the toolkit",
-                "target": "light-time corrected, the toolkit's converged Newtonian correction (CN), observer 399",
-                "deflector_epoch": "t - s*/c, s* = dot(x_A(t) - x_o, -k) held to [0, |x_o - x_s|], k the unit "
-                                   "vector source -> observer, c = 299792.458 km/s",
-                "own_system_rule": "a deflector is not applied to a target in its own system: Sun {10}; Venus "
-                                   "{2, 299}; Jupiter {5}; Saturn {6}; Uranus {7}; Neptune {8}",
-                "ray_inside_disc": "0 < s_ca < |x_o - x_s| and b < the deflector's equatorial radius, both at the "
-                                   "closest-approach position: recorded, nothing computed",
-                "mass": "bm = GM_A / GM_Sun, the system GMs of the constants file",
-                "dlim": DLIM, "sun_distance_far_au": S_FAR,
-                "constants": {"gm_file_sha256": GM_FILE_SHA256, "radii_file_sha256": RADII_FILE_SHA256,
-                              "values": [{"deflector": d["name"], **{k: v for k, v in consts[d["id"]].items()},
-                                          **{f"{k}_bits": bits(v) for k, v in consts[d["id"]].items()}}
-                                         for d in DEFLECTORS]},
-            },
-            "frame_of_date": {"file": frame_source, "longitude": "u = NPB s (row-major), e = R1(eps_true) u, "
-                                                                  "lambda = atan2(e_y, e_x) in [0, 2 pi)"},
             "host": host_record(),
         },
-        request={"instants": {"from": frame_source["sha256"], "count": len(instants)},
-                 "targets": [{"target": n, "target_id": t} for t, n in TARGETS],
-                 "deflectors": [{"deflector": d["name"], "deflector_id": d["id"]} for d in DEFLECTORS],
-                 "regenerate": f"{SCRIPT} --kernel <de440s.bsp> --gm <gm_de440.tpc> --radii <pck00011.tpc> --frame "
-                               "<r7 file> --frame-sha256 <hex> --sofa-build <dir> --sofa-source <dir> --out <dir>"},
-        classification={s: {"class": "reference_only"} for s in sections},
-        row_schema={
-            "section": "deflection | ray_inside_disc",
-            "p": "the light-time corrected direction observer -> target, unit",
-            "natural": "p after iauLd for each applied deflector in `order_applied`",
-            "proper_on": "iauAb(natural)", "proper_off": "iauAb(p), the Sun distance as for proper_on",
-            "proper_off_far": "iauAb(p) with the Sun distance 1e300 au (⚠ outside the routine's physical domain)",
-            "longitude_on": "the longitude of date of proper_on (radian)",
-            "delta_longitude_as_called_arcsec": "longitude_on - longitude_off, folded: the routines as called",
-            "delta_longitude_potential_in_on_leg_only_arcsec": "longitude_on - longitude_off_far, folded",
-            "potential_term_arcsec": "longitude_off - longitude_off_far, folded",
-            "deflectors": "per deflector: applied | not_applicable_own_system | ray_inside_disc, with its geometry",
+        request={"instants": {"from": source["file_sha256"], "count": source["count"]},
+                 "targets": list(TARGETS), "deflectors": [d["id"] for d in DEFLECTORS],
+                 "regenerate": f"{SCRIPT} --kernel <de440s.bsp> --gm <gm_de440.tpc> --radii <pck00011.tpc> "
+                               "--instants <geocentric values file> --instants-sha256 <hex> --sofa-build <dir> "
+                               "--sofa-source <dir> --out <dir>"},
+        classification={s: {"class": "reference_only"} for s in SECTIONS},
+        section_units={s: {"value": ["none", "none", "none"]} for s in SECTIONS},
+        header_members={
+            "inside_disc": disc,
+            "deflector_constants": [{"deflector": d["id"], **pairs(consts[d["id"]], ("gm_km3_s2",
+                                                                                      "equatorial_radius_km"))}
+                                    for d in DEFLECTORS],
         },
-        summary={"rows_by_section": counts, "instants": len(instants), "targets": len(TARGETS)},
-        notes=["⛔ Recorder, never explainer.", "⛔ reference_only, with no band and no budget row."],
+        row_schema={
+            "section": " | ".join(SECTIONS),
+            "value": "the change: the routine token of the row's section, GCRS x y z, dimensionless",
+            "target": "the target's NAIF code",
+            "inputs": f"on {CARRIER} rows and inside_disc entries, once per element: " + ", ".join(INPUT_ORDER),
+            "deflector_states": "per deflector, NAIF ascending: applied | not_applicable_own_system | "
+                                "ray_inside_disc | not_computed, with its geometry where applied or inside the disc",
+        },
+        summary={**counts, "instants": source["count"], "targets": len(TARGETS)},
+        notes=NOTES,
     )
-    written = write_jsonl(args.out / VALUES_PATH, header, rows, declared_sections=sections)
+    written = write_jsonl(args.out / VALUES_PATH, header, rows, declared_sections=list(SECTIONS))
     digest = hashlib.sha256((args.out / VALUES_PATH).read_bytes()).hexdigest()
     print(f"wrote {written} rows -> {args.out / VALUES_PATH} (sha256 {digest[:16]}...); {counts}")
     return 0
