@@ -32,7 +32,7 @@ import pytest
 #: The libraries the oracle half calls: every module of ``requirements.txt`` a test skips
 #: without. ⚠ Names only — nothing is imported here, because a conftest that imports an
 #: optional dependency fails collection for the half that does not need it.
-ORACLE_MODULES: tuple[str, ...] = ("swisseph", "spiceypy", "jplephem", "numpy")
+ORACLE_MODULES: tuple[str, ...] = ("swisseph", "spiceypy", "jplephem", "numpy", "gmpy2", "mpmath")
 
 #: The environment variable a caller uses to declare what it expects to find.
 DECLARATION = "ORACLE_LIBRARIES"

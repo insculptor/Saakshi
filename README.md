@@ -95,6 +95,7 @@ version. What the code imports from it:
 | `pyswisseph` — the ephemeris binding, a compiled extension imported as `swisseph` | `r3_swiss.py`, `convention_probes.py`, `convention_grid.py`, the mean-node and nutation-obliquity generators, `probe6b_ffi.py`, `utc_conversion.py`, `deployment_capture.py` |
 | `spiceypy` (it bundles the SPICE Toolkit), `jplephem`, `numpy` | the kernel readers: `r2_kernel_states.py`, `inter_de_states.py`, `publisher_testpo.py`. `spiceypy` also serves `r1_horizons.py` and `r1_geocentric_vectors.py`, which read a pinned kernel beside the service |
 | `pypdf` | the textual generators (`r6_*`), where a copy arrives as a PDF and is rendered to text |
+| `gmpy2` (MPFR and GMP, in its wheel), `mpmath` | `math_reference_tables.py`: MPFR is the oracle, mpmath the cross-check |
 | `pytest` | the suite |
 | `tzdata` (installed separately, above) | `r5_continuity.py`, which refuses to run without it, and the civil-time tests |
 
@@ -314,6 +315,10 @@ python generators/utc_conversion.py [--ephe-path <directory of .se1 files>] [--f
 python generators/r6_karaka_rules.py --acquire --out out/
 python generators/r6_reduction_fork.py --acquire --out out/
 python generators/r6_reduction_example.py --out out/     # reads the copy the line above acquired
+
+python generators/math_reference_tables.py --domains <the stated domains> --domains-sha256 <its digest> \
+    --special <the stated special selection> --special-sha256 <its digest> --out <a new directory>
+python generators/math_reference_tables.py --verify <that directory>   # every row recomputed from the bytes
 ```
 
 `of_date_candidates.py`, `r5_continuity.py`, `deployment_capture.py` and the two drift jobs
@@ -376,12 +381,13 @@ they are absent it skips and says so:
   `oracle libraries: ABSENT`, and the summary repeats it as a **reduced run**;
 * without `spiceypy`, `jplephem` or `numpy`, the tests of the kernel and service readers that
   need them skip;
+* without `gmpy2` or `mpmath`, the math tables' value tests skip (their sampling rule is tested without them);
 * without `tzdata`, a civil-time test skips;
 * without the three data files in `cache/ephe/`, or `de440s.bsp` in `cache/kernels/`, the
   end-to-end runs that read them skip.
 
-⚠ `ORACLE_LIBRARIES` (`absent` or `present`) is checked against the four oracle modules the
-tests skip without: `swisseph`, `spiceypy`, `jplephem` and `numpy`. `present` means all four,
+⚠ `ORACLE_LIBRARIES` (`absent` or `present`) is checked against the six oracle modules the
+tests skip without: `swisseph`, `spiceypy`, `jplephem`, `numpy`, `gmpy2` and `mpmath`. `present` means all six,
 `absent` means none, and an environment holding some of them is `partial`, which both
 declarations refuse. `tzdata` is not among them, so a run declared either way can still skip a
 civil-time test, and `-rs` is what shows it.
@@ -1041,6 +1047,27 @@ tidiness.** As a bare code-point range it reported **6 077 Latin characters in t
 contains no Latin letter** — braces, brackets and signs that live inside the block — so the
 guard built to catch that copy passed it. See
 `docs/measurements/2026-08-18-the-candidate-that-named-the-hand.md`.
+
+### A math library's values, to more digits than binary64 holds
+
+`math_reference_tables.py` writes one JSONL file per function and stated domain: a header line, then one row per input.
+An input is a binary64 given as its bit pattern and its exact decimal. Its value is given to 60 significant digits
+(MPFR at 256 bits) and as MPFR's correctly rounded binary64.
+
+* ⭐ **The domains and the sample are stated by the consumer, as data**, and read by digest. The generator applies the
+  sampling rule written in its docstring, and refuses to write anything unless its count for every table is the
+  stated count.
+* ⭐ **A special selection** (the binary64 values nearest k·π/2, ranked by how many bits a reduction loses) is checked
+  against the stated list. A key depends only on the exact rational k/x, so x and 4x, say, are **exact** ties, which
+  any finite-precision computation can order only by noise. The generator decides ties exactly. It writes the stated
+  list as it stands only where that list is its own selection up to the order of exactly tied inputs, and it records
+  every place the two differ in the header.
+* ⭐ **mpmath recomputes every row** at 384 bits on its pure-Python integers, so the two libraries share no
+  arithmetic. The printed values must agree to within one unit of the 50th digit, and the binary64 patterns must be
+  equal. mpmath has no negative zero, so signed zeros follow C99's Annex F, as the header states.
+  `--verify` repeats both computations from an emitted directory's bytes.
+* ⛔ No library under test is called, and no error, ulp or band is computed. Comparing a library with these
+  tables is the consumer's measurement.
 
 ### Acquired data
 

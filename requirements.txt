@@ -24,5 +24,11 @@ pyswisseph==2.10.3.2
 #    recorded on every fixture it renders.
 pypdf==5.1.0
 
+# --- the math library's reference tables: MPFR, and the independent cross-check -------------
+# ⭐ MPFR (through gmpy2) gives every value to 60 digits and its correctly rounded binary64; mpmath recomputes every
+#    row at a different precision on its own pure-Python integers. MPFR's version string enters every header.
+gmpy2==2.3.2             # LGPL-3.0-or-later; on macOS arm64 its wheel reports MPFR 4.2.2 and GMP 6.3.0
+mpmath==1.4.1            # BSD-3-Clause
+
 # --- development --------------------------------------------------------------------------
 pytest==8.4.2
