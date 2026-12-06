@@ -200,6 +200,8 @@ generators/              one script per record; each is a recorder
                              queries as it recorded; ⛔ never gates
   r1_geocentric_ut.py        the same geocentric states at instants stated in UT, each sent as
                              written, every row carrying the service's TDB - UT as printed
+  r1_centres_in_system.py    four planets' body centres from each one's own system barycentre, at
+                             that grid's instants, each answer held to one solution for both points
   r2_kernel_states.py        geometric states from a pinned DE kernel, read by two readers
   inter_de_states.py         three fits side by side in their six files, read by two readers; both
                              files of one fit recorded where they share days, ⛔ neither chosen
@@ -290,6 +292,8 @@ python generators/r1_geocentric_vectors.py --profile <a data profile manifest> \
     --kernel <path to de440s.bsp> --out out/ [--plan-only | --from-cache]
 python generators/r1_geocentric_ut.py --instants <a file of UT instants> --instants-sha256 <its digest> \
     --out <a new directory> [--plan-only | --from-cache]
+python generators/r1_centres_in_system.py --grid-values <a geocentric values file> \
+    --grid-values-sha256 <its digest> --out <a new directory> [--plan-only | --from-cache]
 python generators/r3_swiss.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_probes.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_grid.py --ephe-path <directory of .se1 files> \
@@ -1085,6 +1089,20 @@ time list (calendar dates) and the TDB - UT column (on). Everything else is the 
 * ⭐ Every answer is held to its own TIME section, its symbol for TDB - UT, its columns and its calendar mode, all
   pinned from the answer read on 2026-12-06. Its calendar rendering of each instant must name the instant sent.
 * ⛔ TDB - UT is the service's, as printed. Nothing here compares it with another value or derives one.
+
+### Body centres from their own system barycentres
+
+`r1_centres_in_system.py` asks the service for the geometric state of Jupiter's, Uranus's, Neptune's and Pluto's body
+centres, each from its own system's barycentre (`CENTER='500@<n>'`), at the instants of a geocentric values file read
+by its digest. The query is the grid's, by import, with `VEC_CORR='NONE'`.
+
+* ⭐ **One solution for both points.** A probe on 2026-12-06 read, for each of the four pairs, the service naming the
+  same solution for the body and for the barycentre. Every answer is held to that one solution for both; any other
+  pair of names is a stop before anything is written.
+* ⛔ **Two pairs are not asked.** Mars and Saturn, each from its own system barycentre, were answered on that probe
+  from two solutions. The header names them, with the probe answers' digests, and nothing is asked in their place.
+* ⭐ No budget row: every section is `reference_only`, and the header writes `section_units`. ⛔ No difference is
+  computed or written.
 
 ### Acquired data
 

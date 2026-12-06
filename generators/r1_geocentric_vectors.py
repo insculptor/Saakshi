@@ -358,9 +358,13 @@ def chunks(instants: list[Epoch]) -> list[list[Epoch]]:
     return [instants[i:i + CHUNK_SIZE] for i in range(0, len(instants), CHUNK_SIZE)]
 
 
-def query_for(*, command: str, center: str, correction: str, instants: list[Epoch]) -> dict[str, str]:
-    """One request. ⭐ The centre and the correction are its arguments."""
-    if center not in CENTERS:
+def query_for(*, command: str, center: str, correction: str, instants: list[Epoch],
+              centers: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
+    """One request. ⭐ The centre and the correction are its arguments.
+
+    ``centers`` is the table of centres a caller holds its responses to; ⭐ without it, this generator's own.
+    """
+    if center not in (CENTERS if centers is None else centers):
         raise Refusal(f"centre {center!r}: no expectation is recorded for it here")
     if correction not in CORRECTIONS:
         raise Refusal(f"correction {correction!r} is not one the interface's document names")
@@ -516,12 +520,13 @@ def canonical(query: dict[str, str], table_header: re.Pattern[str] = TABLE_HEADE
 
 
 def hold(response: Response, request: dict, *, center: str, version: str | None,
-         solutions: tuple[str, str] | None = None) -> str:
+         solutions: tuple[str, str] | None = None, centers: dict[str, dict[str, str]] | None = None) -> str:
     """⛔ Every check a response is held to. Returns the interface version it named.
 
     ``solutions`` is the (target, centre) pair of solutions the response must name, for a caller whose targets
     are answered from solutions of their own; ⭐ without it, the pair is this table's: DE441 for the target and
-    the centre's recorded solution.
+    the centre's recorded solution. ``centers`` is the table the centre's echo is held to, for a caller whose
+    centres are not this generator's; ⭐ without it, this generator's own.
     """
     where = request["request_id"]
     state, correction, command = response.service_state, request["correction"], request["target"]["command"]
@@ -533,7 +538,7 @@ def hold(response: Response, request: dict, *, center: str, version: str | None,
                       "observed; ask before reading on")
     if version is not None and named != version:
         raise Refusal(f"⛔ STOP: {where}: interface version {named!r} after {version!r} earlier in this run")
-    expected_center = CENTERS[center]
+    expected_center = (CENTERS if centers is None else centers)[center]
     wanted_target, wanted_center = solutions or (EXPECTED_SOLUTION, expected_center["solution"])
     for key, wanted in (("target_solution", wanted_target), ("center_solution", wanted_center)):
         if state.get(key) != wanted:
