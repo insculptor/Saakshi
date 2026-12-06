@@ -1199,6 +1199,55 @@ def write_jsonl(
     return count
 
 
+def write_jsonl_lines(
+    path: Path,
+    header: Header,
+    lines: Iterable[str],
+    *,
+    declared_sections: Sequence[str] | None = None,
+    reserved: Sequence[str] | None = None,
+) -> int:
+    """Write a fixture whose rows are given as the text of lines another fixture holds, each copied unchanged.
+
+    ⭐ The header is written as :func:`write_jsonl` writes it, after the same refusals; each row is held to the same
+    row law, on the object its line parses to. The line itself is then written as given, byte for byte: it is never
+    re-rendered, so a row taken from another file reads here exactly as it read there.
+
+    ⛔ Refused: a line that does not end in exactly one newline, or does not parse to an object whose `record` is
+    `row`. A refusal leaves no file, as in :func:`write_jsonl`.
+
+    Returns the number of rows written.
+    """
+    _check_before_rows(path, header, declared_sections=declared_sections, reserved=reserved)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    try:
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(_header_line(header))
+            for line in lines:
+                where = f"{path}: line {count + 2}"
+                if not line.endswith("\n") or line.count("\n") != 1:
+                    raise FixtureContractError(f"{where}: a row line ends in exactly one newline and holds no other")
+                try:
+                    row = json.loads(line)
+                except ValueError as exc:
+                    raise FixtureContractError(f"{where}: not a row (not JSON: {exc})") from None
+                if not isinstance(row, dict) or row.get("record") != "row":
+                    raise FixtureContractError(f"{where}: not a row (its `record` is not 'row')")
+                _check_row(path, header, {k: v for k, v in row.items() if k != "record"}, count, reserved)
+                fh.write(line)
+                count += 1
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+    if count == 0:
+        path.unlink(missing_ok=True)
+        raise _no_rows(path)
+    return count
+
+
 def bits(value: float) -> str:
     """The IEEE-754 bit pattern of a double, as 16 lowercase hex digits.
 
