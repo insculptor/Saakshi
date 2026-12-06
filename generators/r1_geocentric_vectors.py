@@ -433,8 +433,14 @@ class Response:
     data_rows: tuple[tuple[str, ...], ...]
 
 
-def split(payload: bytes, *, query: dict[str, str]) -> Response:
+#: The table's column header line, as this table's answers print it.
+TABLE_HEADER = re.compile(r"^ *JDTDB,.*$", re.M)
+
+
+def split(payload: bytes, *, query: dict[str, str], table_header: re.Pattern[str] = TABLE_HEADER) -> Response:
     """R1's split of a response, over this table: the interface named, the stamp cut, the service state recorded.
+
+    ``table_header`` is the column header line a caller's table prints; ⭐ without it, this table's.
 
     ⭐ Every rule of the split is `service.py`'s: its signature keys, its envelope and service-state patterns and
     their `required` flags, its one-match location, its marker, and the constants it reads the response for. What
@@ -480,7 +486,7 @@ def split(payload: bytes, *, query: dict[str, str]) -> Response:
     for start, end, name in sorted(cuts, reverse=True):
         resource = resource[:start] + service._EXCLUDED.format(name=name) + resource[end:]
 
-    headers = list(re.finditer(r"^ *JDTDB,.*$", text, re.M))
+    headers = list(table_header.finditer(text))
     if len(headers) != 1:
         raise ServiceFormatError(f"{where}: the column header matched {len(headers)} times and must match once")
     columns = tuple(part.strip() for part in headers[0].group(0).split(",") if part.strip())
@@ -504,9 +510,9 @@ def split(payload: bytes, *, query: dict[str, str]) -> Response:
     )
 
 
-def canonical(query: dict[str, str]) -> Callable[[bytes], bytes]:
+def canonical(query: dict[str, str], table_header: re.Pattern[str] = TABLE_HEADER) -> Callable[[bytes], bytes]:
     """The canonical form `retrieve()` digests: the resource of :func:`split`."""
-    return lambda payload: split(payload, query=query).resource_text.encode("utf-8")
+    return lambda payload: split(payload, query=query, table_header=table_header).resource_text.encode("utf-8")
 
 
 def hold(response: Response, request: dict, *, center: str, version: str | None,
@@ -597,13 +603,18 @@ def _transient(exc: AcquisitionError) -> bool:
 
 
 def read_live(request: dict, stem: Path, *, sleep: Callable[[float], None] | None = None,
-              fetch: Callable[..., object] | None = None) -> Read:
-    """One live request through R1's retrieval, backing off on a transient failure, then the copy kept."""
+              fetch: Callable[..., object] | None = None,
+              address: Callable[[dict[str, str]], str] = service.build_url,
+              table_header: re.Pattern[str] = TABLE_HEADER) -> Read:
+    """One live request through R1's retrieval, backing off on a transient failure, then the copy kept.
+    ``address`` turns the query into the address requested and ``table_header`` is the column header line the
+    answer prints; ⭐ without them, R1's."""
     sleep, fetch = sleep or time.sleep, fetch or retrieve
-    url = service.build_url(request["query"])
+    url = address(request["query"])
     for attempt, pause in enumerate((*BACKOFF_SECONDS, None)):
         try:
-            retrieval = fetch(url, cache=stem.with_suffix(".txt"), canonical=canonical(request["query"]))
+            retrieval = fetch(url, cache=stem.with_suffix(".txt"),
+                              canonical=canonical(request["query"], table_header))
             break
         except AcquisitionError as exc:
             if pause is None or not _transient(exc):
@@ -620,11 +631,13 @@ def read_live(request: dict, stem: Path, *, sleep: Callable[[float], None] | Non
                 resource_bytes=len(retrieval.resource), acquired_on=acquired_on, kind="live_request")
 
 
-def read_cached(request: dict, stem: Path) -> Read:
+def read_cached(request: dict, stem: Path, *,
+                address: Callable[[dict[str, str]], str] = service.build_url,
+                table_header: re.Pattern[str] = TABLE_HEADER) -> Read:
     """⭐ THE CACHE-READ PATH. The response kept when it was requested, checked three ways before it is read: the
     address recorded beside it is this request's, the resource it renders is the copy kept, and both digest to
     the value recorded. ⛔ A missing or disagreeing copy refuses; nothing is fetched in its place."""
-    url = service.build_url(request["query"])
+    url = address(request["query"])
     where = request["request_id"]
     files = {suffix: stem.with_suffix(suffix) for suffix in (".txt", ".payload", ".acquired.json")}
     missing = [str(path.name) for path in files.values() if not path.is_file()]
@@ -634,7 +647,7 @@ def read_cached(request: dict, stem: Path) -> Read:
     if record["url"] != url:
         raise Refusal(f"{where}: the kept copy was requested at another address")
     payload = files[".payload"].read_bytes()
-    resource = canonical(request["query"])(payload)
+    resource = canonical(request["query"], table_header)(payload)
     digest = hashlib.sha256(resource).hexdigest()
     if resource != files[".txt"].read_bytes() or digest != record["resource_sha256"]:
         raise Refusal(f"{where}: the kept response, its kept resource and its recorded digest do not agree")

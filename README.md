@@ -198,6 +198,8 @@ generators/              one script per record; each is a recorder
                              read live or from the copies it kept; ⛔ derives nothing
   r1_geocentric_drift.py     whether that service still answers a stated sample of that grid's own
                              queries as it recorded; ⛔ never gates
+  r1_geocentric_ut.py        the same geocentric states at instants stated in UT, each sent as
+                             written, every row carrying the service's TDB - UT as printed
   r2_kernel_states.py        geometric states from a pinned DE kernel, read by two readers
   inter_de_states.py         three fits side by side in their six files, read by two readers; both
                              files of one fit recorded where they share days, ⛔ neither chosen
@@ -286,6 +288,8 @@ python generators/r1_of_date_probe.py --profile <a data profile manifest> \
     --cache <a directory outside this tree> --out <a file outside this tree>
 python generators/r1_geocentric_vectors.py --profile <a data profile manifest> \
     --kernel <path to de440s.bsp> --out out/ [--plan-only | --from-cache]
+python generators/r1_geocentric_ut.py --instants <a file of UT instants> --instants-sha256 <its digest> \
+    --out <a new directory> [--plan-only | --from-cache]
 python generators/r3_swiss.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_probes.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_grid.py --ephe-path <directory of .se1 files> \
@@ -1068,6 +1072,19 @@ An input is a binary64 given as its bit pattern and its exact decimal. Its value
   `--verify` repeats both computations from an emitted directory's bytes.
 * ⛔ No library under test is called, and no error, ulp or band is computed. Comparing a library with these
   tables is the consumer's measurement.
+
+### The same states, asked in UT
+
+`r1_geocentric_ut.py` asks the service for the geocentric grid's states at instants a consumer states in UT. The
+instants are data, read by digest. Three parameters of the grid's request differ: the time scale (UT), the type of the
+time list (calendar dates) and the TDB - UT column (on). Everything else is the grid's, by import.
+
+* ⛔ **The instant sent is the instant recorded.** Each is sent as written, with its 'T' as a space, because the service
+  reads the 'T' form as unreadable. The list's spaces go as %20, as the interface's document asks. No Julian day is
+  computed on this side, and no instant moves between time scales.
+* ⭐ Every answer is held to its own TIME section, its symbol for TDB - UT, its columns and its calendar mode, all
+  pinned from the answer read on 2026-12-06. Its calendar rendering of each instant must name the instant sent.
+* ⛔ TDB - UT is the service's, as printed. Nothing here compares it with another value or derives one.
 
 ### Acquired data
 
