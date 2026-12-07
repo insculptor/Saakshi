@@ -610,16 +610,19 @@ def _transient(exc: AcquisitionError) -> bool:
 def read_live(request: dict, stem: Path, *, sleep: Callable[[float], None] | None = None,
               fetch: Callable[..., object] | None = None,
               address: Callable[[dict[str, str]], str] = service.build_url,
-              table_header: re.Pattern[str] = TABLE_HEADER) -> Read:
+              table_header: re.Pattern[str] = TABLE_HEADER,
+              canonical_form: Callable[[dict[str, str]], Callable[[bytes], bytes]] | None = None) -> Read:
     """One live request through R1's retrieval, backing off on a transient failure, then the copy kept.
     ``address`` turns the query into the address requested and ``table_header`` is the column header line the
-    answer prints; ⭐ without them, R1's."""
+    answer prints; ``canonical_form`` gives the rule that cuts a query's resource from its response, for a caller
+    whose table is not a vector table; ⭐ without them, R1's."""
     sleep, fetch = sleep or time.sleep, fetch or retrieve
     url = address(request["query"])
+    form = (canonical_form or (lambda query: canonical(query, table_header)))(request["query"])
     for attempt, pause in enumerate((*BACKOFF_SECONDS, None)):
         try:
             retrieval = fetch(url, cache=stem.with_suffix(".txt"),
-                              canonical=canonical(request["query"], table_header))
+                              canonical=form)
             break
         except AcquisitionError as exc:
             if pause is None or not _transient(exc):
@@ -638,7 +641,8 @@ def read_live(request: dict, stem: Path, *, sleep: Callable[[float], None] | Non
 
 def read_cached(request: dict, stem: Path, *,
                 address: Callable[[dict[str, str]], str] = service.build_url,
-                table_header: re.Pattern[str] = TABLE_HEADER) -> Read:
+                table_header: re.Pattern[str] = TABLE_HEADER,
+                canonical_form: Callable[[dict[str, str]], Callable[[bytes], bytes]] | None = None) -> Read:
     """⭐ THE CACHE-READ PATH. The response kept when it was requested, checked three ways before it is read: the
     address recorded beside it is this request's, the resource it renders is the copy kept, and both digest to
     the value recorded. ⛔ A missing or disagreeing copy refuses; nothing is fetched in its place."""
@@ -652,7 +656,7 @@ def read_cached(request: dict, stem: Path, *,
     if record["url"] != url:
         raise Refusal(f"{where}: the kept copy was requested at another address")
     payload = files[".payload"].read_bytes()
-    resource = canonical(request["query"], table_header)(payload)
+    resource = (canonical_form or (lambda query: canonical(query, table_header)))(request["query"])(payload)
     digest = hashlib.sha256(resource).hexdigest()
     if resource != files[".txt"].read_bytes() or digest != record["resource_sha256"]:
         raise Refusal(f"{where}: the kept response, its kept resource and its recorded digest do not agree")
