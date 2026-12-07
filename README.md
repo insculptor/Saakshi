@@ -202,6 +202,9 @@ generators/              one script per record; each is a recorder
                              written, every row carrying the service's TDB - UT as printed
   r1_centres_in_system.py    four planets' body centres from each one's own system barycentre, at
                              that grid's instants, each answer held to one solution for both points
+  r1_retrograde_stations.py  where the printed apparent right ascension and ecliptic longitude turn
+                             at each published retrograde station: plateaus on lattices, never
+                             interpolated; ⛔ compares no model
   r2_kernel_states.py        geometric states from a pinned DE kernel, read by two readers
   inter_de_states.py         three fits side by side in their six files, read by two readers; both
                              files of one fit recorded where they share days, ⛔ neither chosen
@@ -294,6 +297,8 @@ python generators/r1_geocentric_ut.py --instants <a file of UT instants> --insta
     --out <a new directory> [--plan-only | --from-cache]
 python generators/r1_centres_in_system.py --grid-values <a geocentric values file> \
     --grid-values-sha256 <its digest> --out <a new directory> [--plan-only | --from-cache]
+python generators/r1_retrograde_stations.py --apparitions <a transcription of published stations> \
+    --apparitions-sha256 <its digest> --out <a new directory> [--plan-only | --from-cache]
 python generators/r3_swiss.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_probes.py --ephe-path <directory of .se1 files> --out out/
 python generators/convention_grid.py --ephe-path <directory of .se1 files> \
@@ -1103,6 +1108,25 @@ by its digest. The query is the grid's, by import, with `VEC_CORR='NONE'`.
   from two solutions. The header names them, with the probe answers' digests, and nothing is asked in their place.
 * ⭐ No budget row: every section is `reference_only`, and the header writes `section_units`. ⛔ No difference is
   computed or written.
+
+### Where published retrograde stations fall, in two angles
+
+`r1_retrograde_stations.py` reads a transcription of the Stationary instants the National Astronomical Observatory of
+Japan publishes (UT, to the minute; its glossary defines the word by right ascension), named by its digest, and asks the
+service, from the geocentre, for two printed angles: apparent right ascension of date (quantity 2) and ecliptic-of-date
+longitude (quantity 31). First a lattice six hours apart over each body's whole span, then whole minutes over the
+coarse brackets of each station's two angles. Targets are the grid's: Mercury's and Venus's body centres, the system
+barycentres of Mars, Jupiter and Saturn.
+
+* ⭐ **A station is a plateau, never an interpolation**: the run of lattice instants printing the extreme value.
+  Printing is monotone, so where the angle has one extremum in a bracket it lies strictly between the instants either
+  side of the plateau. Held on every bracket, or refused: one run, no turn outside it, not at either end.
+* ⭐ **Nothing is assumed about how far the longitude station lies from the published one.** Every coarse extremum of
+  each angle is found, paired in order, and matched one to one to the published apparitions; anything else refuses.
+* ⛔ **The printed rate of right ascension (quantity 3) is not read.** Measured on 2026-12-07 at one Saturn station: its
+  zero fell about two hours before the extremum of the right ascension the same responses printed.
+* ⭐ Derived, and only by differences of printed values: minutes between plateaus and each apparition's arc in
+  longitude, exact on the printed decimals. No budget row; every section `reference_only`. ⛔ No model is compared.
 
 ### Acquired data
 
