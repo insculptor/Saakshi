@@ -387,6 +387,47 @@ def test_an_argument_that_cannot_be_recorded_as_given_is_refused(at_tt_inputs, t
     assert not (tmp_path / "out").exists()
 
 
+def _without(args: list[str], *names: str) -> list[str]:
+    out, skip = [], False
+    for i, x in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if x in names:
+            skip = True
+            continue
+        out.append(x)
+    return out
+
+
+def test_frame_only_writes_the_frame_alone_byte_for_byte_the_pairs_frame(at_tt_inputs, tmp_path):
+    argv, _ = at_tt_inputs
+    assert r7.main(argv()) == 0
+    alone = tmp_path / "alone"
+    assert r7.main([*_without(argv(**{"--out": alone}), "--obliquity-budget-row", "--obliquity-band"),
+                    "--frame-only"]) == 0
+    assert (alone / r7.FRAME_AT_TT_PATH).read_bytes() == (tmp_path / "out" / r7.FRAME_AT_TT_PATH).read_bytes()
+    assert not (alone / r7.OBLIQUITY_AT_TT_PATH).exists()
+
+
+@pytest.mark.parametrize("keep", ["--obliquity-budget-row", "--obliquity-band"])
+def test_frame_only_with_a_row_or_a_band_is_refused_and_writes_nothing(at_tt_inputs, tmp_path, keep):
+    argv, _ = at_tt_inputs
+    other = {"--obliquity-budget-row": "--obliquity-band", "--obliquity-band": "--obliquity-budget-row"}[keep]
+    with pytest.raises(r7.Refusal, match="frame-only"):
+        r7.main([*_without(argv(), other), "--frame-only"])
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("drop, match", [("--obliquity-budget-row", "empty or padded"),
+                                         ("--obliquity-band", "not a plain decimal")])
+def test_without_frame_only_a_missing_row_or_band_is_refused(at_tt_inputs, tmp_path, drop, match):
+    argv, _ = at_tt_inputs
+    with pytest.raises(r7.Refusal, match=match):
+        r7.main(_without(argv(), drop))
+    assert not (tmp_path / "out").exists()
+
+
 def test_an_at_tt_record_is_never_overwritten(at_tt_inputs):
     argv, _ = at_tt_inputs
     r7.main(argv())

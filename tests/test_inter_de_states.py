@@ -8,6 +8,7 @@ Toolkit's own writer and runs the whole measurement on them; it runs wherever th
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -83,6 +84,28 @@ def test_an_instant_reaches_both_readers_exactly_or_not_at_all():
         gen.et_seconds(2451545.1)
     whole, fraction = gen.split_jd(2396752.5625)
     assert (whole, fraction) == (2396752.0, 0.5625) and whole + fraction == 2396752.5625
+
+
+def test_a_half_second_instant_is_refused_unless_half_a_second_is_the_step_named():
+    jd = 2451545.0 + 1.0 / 16.0 + 2.0 ** -8  # 5 400 s + 337.5 s
+    with pytest.raises(gen.Refusal, match="whole TDB seconds"):
+        gen.et_seconds(jd)
+    assert gen.et_seconds(jd, step=0.5) == 5737.5
+    with pytest.raises(gen.Refusal, match="0.5-second steps"):
+        gen.et_seconds(jd + 2.0 ** -20, step=0.5)
+    with pytest.raises(gen.Refusal, match="whole TDB seconds"):
+        gen.grid_points([jd], jd - 1, jd + 1)
+    assert {p.jd for p in gen.grid_points([jd], jd - 1, jd + 1, step=0.5)} == {jd}
+
+
+def test_only_a_named_step_changes_the_header():
+    grid = {"values_sha256": "0" * 64, "instants": 1, "rule": "r"}
+    assert gen.stepped(grid, 1.0) == (grid, gen.ROW_SCHEMA)
+    half, schema = gen.stepped(grid, 0.5)
+    assert half == {**grid, "instant_step_seconds": 0.5}
+    assert "whole number of 0.5-second steps of TDB past J2000" in schema["jd_tdb"]
+    assert {k: v for k, v in schema.items() if k != "jd_tdb"} == {
+        k: v for k, v in gen.ROW_SCHEMA.items() if k != "jd_tdb"}
 
 
 def test_a_segment_names_every_record_boundary_and_its_own_coverage():
@@ -450,3 +473,11 @@ def test_the_whole_measurement_on_six_written_kernels(tmp_path):
     assert sum(p["different"] for p in summary["packaging"]) == len(differing)
     floors = gen.reader_summary(points, readings, gen.GRID)
     assert all(f["states"] > 0 for f in floors)
+    # ⭐ the same files at half-second instants: refused by default, read by both readers at the step named
+    half = [T0 + 1 + 2.0 ** -8, T0 + 16 - 2.0 ** -8]
+    with pytest.raises(gen.Refusal, match="whole TDB seconds"):
+        gen.measure(kernels, indexed, gen.grid_points(half, lo, hi, step=0.5))
+    stepped = gen.measure(kernels, indexed, gen.grid_points(half, lo, hi, step=0.5),
+                          open_readers=functools.partial(gen.Readers, step=0.5))
+    rows = list(gen.iter_rows(gen.grid_points(half, lo, hi, step=0.5), stepped, {}, gen.GRID))
+    assert {r["jd_tdb"] for r in rows} == set(half)

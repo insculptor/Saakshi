@@ -242,6 +242,21 @@ def test_a_values_file_that_is_not_the_grid_is_refused(tmp_path, kwargs, match):
         d.read_elements(path, digest)
 
 
+def test_a_values_file_of_one_target_is_read_only_when_that_target_is_named(tmp_path):
+    path, digest = _values_file(tmp_path, [2451545.0, 2451545.0 + 2.0 ** -8], order=(199,))
+    with pytest.raises(d.Refusal, match="target by target"):
+        d.read_elements(path, digest)
+    elements, ids, _ = d.read_elements(path, digest, targets=(199,))
+    assert elements == [(199, 2451545.0), (199, 2451545.0 + 2.0 ** -8)] and len(ids) == 2
+    assert d.chosen_targets("199") == (199,) and d.chosen_targets(",".join(map(str, d.TARGETS))) == d.TARGETS
+
+
+@pytest.mark.parametrize("text", ["", "199,199", "199,10", "3", "199;10", "x"])
+def test_targets_that_are_not_a_subsequence_of_the_ten_are_refused(text):
+    with pytest.raises(d.Refusal, match="--targets"):
+        d.chosen_targets(text)
+
+
 def test_a_values_file_of_another_digest_is_refused(tmp_path):
     path, _ = _values_file(tmp_path, [2451545.0])
     with pytest.raises(d.Refusal, match="sha256"):
@@ -311,6 +326,20 @@ def everything(monkeypatch, tmp_path):
     pytest.importorskip("spiceypy", reason="the SPICE binding is absent")
     monkeypatch.setattr(d, "generator_for", lambda script: IDENTITY)
     return names, kernel
+
+
+def test_a_run_over_one_target_at_half_second_instants_writes_that_target_alone(everything, tmp_path):
+    names, kernel = everything
+    jds = [2461096.1875 - 2.0 ** -8, 2461096.1875 + 2.0 ** -8]
+    values, digest = _values_file(tmp_path, jds, order=(199,))
+    d.main(["--kernel", str(kernel), "--gm", names["R7_NAIF_GM"], "--radii", names["R7_NAIF_RADII"], "--instants",
+            str(values), "--instants-sha256", digest, "--sofa-build", names["R7_SOFA_BUILD"], "--sofa-source",
+            names["R7_SOFA_SOURCE"], "--out", str(tmp_path / "out"), "--targets", "199"])
+    lines = [json.loads(x) for x in (tmp_path / "out" / d.VALUES_PATH).read_text().splitlines()]
+    header, rows = lines[0], lines[1:]
+    assert header["request"]["targets"] == [199] and header["summary"]["targets"] == 1
+    assert {r["target"] for r in rows} == {199} and {r["jd_tdb_bits"] for r in rows} == {bits(j) for j in jds}
+    assert len(rows) + 3 * len(header["inside_disc"]) == 3 * 2
 
 
 def test_a_short_run_writes_three_changes_per_element_and_keeps_the_own_system_rule(everything, tmp_path):

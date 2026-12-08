@@ -1,0 +1,443 @@
+"""R1 — Mercury's apparent geocentric state at the two stencil points around each instant of an earlier lattice.
+
+An earlier values file of this repository (named by its digest) declares a lattice of TDB Julian days ``k/16``. Each
+lattice instant is written as a two-part TT Julian date ``(day, fraction)`` by **one declared reading**, named on the
+command line (a split of the lattice number itself, or the parts a time-argument file names by its digest); around it, two stencil points are formed, ``(day, fraction + 2^-8)`` and ``(day, fraction - 2^-8)``,
+each by one IEEE-754 addition to the fraction, ⛔ with no normalisation (moving magnitude between the parts would
+change the bits). The publisher's ephemeris service is then asked, from the geocentre, for Mercury's (199) state in
+the ICRF with light-time and stellar aberration, at each stencil point's instant, and every value is written down
+as printed, with its bit pattern.
+
+* ⭐ **Every instant's bits are written on its row**: the two TT parts, the instant asked (their exact sum, as a TDB
+  Julian date), the lattice instant it stands beside and that instant's two parts, which side it is, and the
+  represented difference of the pair's fractions (``fraction+ - fraction-``, ⛔ never ``2 * 2^-8``). The file is its
+  own time-argument file: one row per instant, each carrying its two TT parts.
+* ⭐ **The instant asked** is, under a split reading, the exact sum of the two parts; under the given reading, the
+  lattice instant plus or minus 2^-8 (one exact addition), which the time-argument file's own conversion of the
+  point's two TT parts must give as one double, bit for bit. ⛔ Refused unless exact and an exact 256th of a day (what
+  the service's 9-decimal echo holds bit for bit). ⛔ No conversion between time scales is made here; the reading
+  named relates the parts to the instant.
+* ⭐ **Everything else is the geocentric grid's, by import**: the request (frame, system, scale, units, table), the
+  response's split, every statement each answer is held to (DE441 for the body and the centre; every instant echoed),
+  the live and cache-read paths.
+* ⛔ **No rate is formed here.** The rows are states at stencil instants; every section is ``reference_only``.
+* ⛔ **Recorder, never explainer.**
+
+Usage:
+    python generators/r1_rate_stencil.py --lattice FILE --lattice-sha256 HEX --reading TOKEN --out DIR
+        --budget-row ROW [--cache DIR] [--from-cache] [--plan-only]
+        [--tt-parts FILE --tt-parts-sha256 HEX --tt-parts-produced-by TEXT --tt-parts-conversion TOKEN]
+    (the four --tt-parts options are required with the reading given-tt, and refused with any other)
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import math
+import struct
+import sys
+import time
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Callable
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+for _path in (str(HERE.parent / "src"), str(HERE)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from saakshi import service  # noqa: E402
+from saakshi.acquisition import USER_AGENT, AcquisitionError, retrieve  # noqa: E402
+from saakshi.fixture import Header, bits, describe_reserved_names, patterned, write_jsonl  # noqa: E402
+from saakshi.provenance import generator_for, host_record, today  # noqa: E402
+from saakshi.service import ServiceFormatError  # noqa: E402
+
+import r1_geocentric_vectors as grid  # noqa: E402
+
+SCRIPT = "generators/r1_rate_stencil.py"
+VALUES_PATH = "service/r1-rate-stencil.jsonl"
+ACQUISITION_PATH = "service/r1-rate-stencil-acquisition.jsonl"
+CACHE_SUBDIRECTORY = "r1-rate-stencil"
+CENTER = "500@399"
+TARGET = {"command": "199", "label": "Mercury", "point": "body_centre"}
+CORRECTION = "LT+S"
+Refusal = grid.Refusal
+
+#: The step, in days, added to and taken from each lattice instant's fraction.
+STEP_DAYS = 2.0 ** -8
+LATTICE_PER_DAY = 16
+#: ⭐ The finest instant the service's echo holds bit for bit here: 8 decimals of a day are exact at 2^-8.
+ECHO_PER_DAY = 256
+
+STENCIL_RULE = ("around each lattice instant, written as two TT parts (day, fraction) by the reading named: "
+                "(day, fraction + 2^-8) and (day, fraction - 2^-8), each one IEEE-754 addition to the fraction, "
+                "⛔ never normalised; the instant asked, a TDB Julian date, is as the reading states")
+GIVEN = "given-tt"
+
+
+def _floor(jd: float) -> tuple[float, float]:
+    day = float(math.floor(jd))
+    return day, jd - day
+
+
+def _half_day(jd: float) -> tuple[float, float]:
+    day = float(math.floor(jd - 0.5)) + 0.5
+    return day, jd - day
+
+
+def _whole(jd: float) -> tuple[float, float]:
+    return jd, 0.0
+
+
+#: ⭐ The readings this generator can make, each named by one token and its words. A split reading takes the lattice's
+#: TDB number as the TT Julian date unchanged; the given reading takes the parts a time-argument file names, and makes
+#: no conversion itself.
+READINGS: dict[str, dict] = {
+    "lattice-as-tt:floor": {"split": _floor, "words": (
+        "the lattice's TDB Julian day taken as the TT Julian date, unconverted; day = its floor, fraction = the rest")},
+    "lattice-as-tt:half-day": {"split": _half_day, "words": (
+        "the lattice's TDB Julian day taken as the TT Julian date, unconverted; day = the latest x.5 not after it, "
+        "fraction = the rest")},
+    "lattice-as-tt:whole": {"split": _whole, "words": (
+        "the lattice's TDB Julian day taken as the TT Julian date, unconverted; day = the whole value, fraction = 0.0")},
+    GIVEN: {"split": None, "words": (
+        "each lattice instant's two TT parts as the time-argument file named by its digest gives them (its producer and "
+        "its conversion named beside it); the stencil points' TT parts are formed here and must equal the file's, bit "
+        "for bit; the instant asked is the lattice instant plus or minus 2^-8, which the file's own conversion of the "
+        "point's TT parts must give as one double, bit for bit")},
+}
+SPLITS = sorted(k for k, v in READINGS.items() if v["split"] is not None)
+
+
+@dataclass(frozen=True)
+class LatticePoint:
+    jd: float
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Point:
+    """One stencil instant: the two TT parts, the instant asked, and the lattice instant it stands beside."""
+
+    side: str
+    tt_parts: tuple[float, float]
+    jd_tdb: float
+    parent_jd: float
+    parent_parts: tuple[float, float]
+    delta_t: float
+    reasons: tuple[str, ...]
+
+    @property
+    def parent_bits(self) -> str:
+        return bits(self.parent_jd)
+
+    def epoch(self) -> grid.Epoch:
+        return grid.Epoch(jd_tdb=self.jd_tdb, reasons=list(self.reasons))
+
+
+def lattice(path: Path, expected_sha256: str) -> list[LatticePoint]:
+    """The lattice instants an earlier values file declares in its header, read by its digest."""
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_sha256:
+        raise Refusal(f"the lattice file's sha256 is {actual}, not {expected_sha256}")
+    header = json.loads(data.decode("utf-8").splitlines()[0])
+    listed = header.get("request", {}).get("instants", {})
+    values = listed.get("values")
+    if not isinstance(values, list) or not values or listed.get("count") != len(values):
+        raise Refusal("the lattice file's header lists no instants, or a count that is not the list's")
+    out: list[LatticePoint] = []
+    for n, entry in enumerate(values):
+        jd = entry.get("jd_tdb")
+        if not isinstance(jd, float) or bits(jd) != entry.get("jd_tdb_bits"):
+            raise Refusal(f"lattice instant {n}: jd_tdb and its pattern are different numbers")
+        if (Fraction(jd) * LATTICE_PER_DAY).denominator != 1:
+            raise Refusal(f"lattice instant {n}: JD {jd!r} is not an exact sixteenth of a day")
+        if out and jd <= out[-1].jd:
+            raise Refusal(f"lattice instant {n}: JD {jd!r} is not after the one before it")
+        out.append(LatticePoint(jd=jd, reasons=tuple(entry.get("reasons") or ())))
+    return out
+
+
+def exact_sum(day: float, fraction: float, *, what: str) -> float:
+    """⛔ The instant asked: the two parts' sum, refused unless exact and an exact 256th of a day."""
+    total = day + fraction
+    if not math.isfinite(total) or Fraction(total) != Fraction(day) + Fraction(fraction):
+        raise Refusal(f"{what}: the parts ({day!r}, {fraction!r}) do not sum exactly")
+    if (Fraction(total) * ECHO_PER_DAY).denominator != 1:
+        raise Refusal(f"{what}: JD {total!r} is not an exact 256th of a day")
+    return total
+
+
+def _pattern_list(value, n: int, *, where: str) -> list[str]:
+    if not (isinstance(value, list) and len(value) == n and all(isinstance(x, str) and len(x) == 16 for x in value)):
+        raise Refusal(f"{where}: not {n} bit patterns of 16 hex digits")
+    for x in value:
+        int(x, 16)
+    return value
+
+
+def _of(pattern: str) -> float:
+    return struct.unpack(">d", bytes.fromhex(pattern))[0]
+
+
+def given_parts(path: Path, expected_sha256: str, found: list[LatticePoint]) -> dict[str, dict]:
+    """Each lattice instant's two TT parts, and each stencil point's, as a time-argument file names them.
+
+    ⛔ Refused unless: the digest is the one named; one row per lattice instant, no other, none twice; no row hands the
+    lattice's own TDB number to the TT argument (the parts ``(jd_tdb, ±0.0)``); every pattern is 16 hex digits.
+    """
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_sha256:
+        raise Refusal(f"the time-argument file's sha256 is {actual}, not {expected_sha256}")
+    out: dict[str, dict] = {}
+    for number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+        row = json.loads(line)
+        if row.get("record") != "row":
+            continue
+        where = f"time-argument line {number}"
+        key = row.get("jd_tdb_bits")
+        _pattern_list([key], 1, where=where)
+        tt = _pattern_list(row.get("tt_parts_bits"), 2, where=where)
+        if tt[0] == key and _of(tt[1]) == 0.0:  # ⛔ +0.0 and -0.0 alike
+            raise Refusal(f"{where}: the TT parts are the TDB instant itself")
+        sides = {}
+        for side in ("plus", "minus"):
+            given = row.get(side)
+            if not isinstance(given, dict):
+                raise Refusal(f"{where}: no {side} point")
+            sides[side] = {"tt_parts_bits": _pattern_list(given.get("tt_parts_bits"), 2, where=f"{where} {side}"),
+                           "tdb_one_double_bits": _pattern_list([given.get("tdb_one_double_bits")], 1,
+                                                                where=f"{where} {side}")[0]}
+        if key in out:
+            raise Refusal(f"{where}: a second row for one lattice instant")
+        out[key] = {"tt_parts_bits": tt, **sides}
+    wanted = {bits(p.jd) for p in found}
+    if set(out) != wanted:
+        raise Refusal(f"the time-argument file's {len(out)} instants are not the lattice's {len(wanted)}: "
+                      f"{len(wanted - set(out))} missing, {len(set(out) - wanted)} other")
+    return out
+
+
+def stencil_instant(jd: float, side: str, *, what: str) -> float:
+    """⛔ The given reading's instant asked: the lattice instant plus or minus the step, one addition, refused unless
+    exact and an exact 256th of a day."""
+    total = jd + STEP_DAYS if side == "plus" else jd - STEP_DAYS
+    want = Fraction(jd) + (Fraction(STEP_DAYS) if side == "plus" else -Fraction(STEP_DAYS))
+    if not math.isfinite(total) or Fraction(total) != want:
+        raise Refusal(f"{what}: the lattice instant {side} the step is not exact")
+    if (Fraction(total) * ECHO_PER_DAY).denominator != 1:
+        raise Refusal(f"{what}: JD {total!r} is not an exact 256th of a day")
+    return total
+
+
+def pair(fraction: float) -> tuple[float, float, float]:
+    """The two stencil fractions and their represented difference, ``plus - minus``: ⛔ never ``2 * STEP_DAYS``,
+    which a fraction that is not a multiple of the step would make a different number."""
+    plus, minus = fraction + STEP_DAYS, fraction - STEP_DAYS
+    return plus, minus, plus - minus
+
+
+def stencil(found: list[LatticePoint], *, reading: str, given: dict[str, dict] | None = None) -> list[Point]:
+    """Two stencil points per lattice instant, in time order."""
+    if reading not in READINGS:
+        raise Refusal(f"the reading {reading!r} is not one this generator makes: {sorted(READINGS)}")
+    if (reading == GIVEN) != (given is not None):
+        raise Refusal(f"the reading {reading!r} {'needs' if reading == GIVEN else 'takes no'} time-argument file")
+    split = READINGS[reading]["split"]
+    points: list[Point] = []
+    for parent in found:
+        what = f"lattice instant {parent.jd!r}"
+        if given is None:
+            day, fraction = split(parent.jd)
+            exact_sum(day, fraction, what=what)  # ⛔ the split must name the same instant
+        else:
+            day, fraction = (_of(x) for x in given[bits(parent.jd)]["tt_parts_bits"])
+        plus, minus, delta = pair(fraction)
+        for side, part in (("minus", minus), ("plus", plus)):
+            if given is None:
+                jd = exact_sum(day, part, what=f"the {side} point beside {parent.jd!r}")
+            else:
+                stated = given[bits(parent.jd)][side]
+                if [bits(day), bits(part)] != stated["tt_parts_bits"]:
+                    raise Refusal(f"{what}: the {side} point's TT parts formed here are not the file's")
+                jd = stencil_instant(parent.jd, side, what=what)
+                if bits(jd) != stated["tdb_one_double_bits"]:
+                    raise Refusal(f"{what}: the file's conversion of the {side} point's TT parts is not the instant "
+                                  f"asked, as one double")
+            points.append(Point(side=side, tt_parts=(day, part), jd_tdb=jd, parent_jd=parent.jd,
+                                parent_parts=(day, fraction), delta_t=delta, reasons=parent.reasons))
+    points.sort(key=lambda p: p.jd_tdb)
+    if len({p.jd_tdb for p in points}) != len(points) or len(points) != 2 * len(found):
+        raise Refusal("two stencil points name one instant")
+    return points
+
+
+def plan(points: list[Point]) -> list[dict]:
+    pieces = grid.chunks([p.epoch() for p in points])
+    return [{"request_id": f"{grid.CORRECTION_SLUGS[CORRECTION]}-{TARGET['command']}-c{i:02d}",
+             "correction": CORRECTION, "target": TARGET, "chunk": i, "instants": piece,
+             "query": grid.query_for(command=TARGET["command"], center=CENTER, correction=CORRECTION, instants=piece)}
+            for i, piece in enumerate(pieces)]
+
+
+def cache_stem(cache: Path, *, digest: str, index: int) -> Path:
+    return (cache / CACHE_SUBDIRECTORY / "center_500_399" / f"corr_{grid.CORRECTION_SLUGS[CORRECTION]}"
+            / f"epochs_{digest[:16]}_by_{grid.CHUNK_SIZE}" / f"{TARGET['command']}-c{index:02d}")
+
+
+def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool,
+         sleep: Callable[[float], None] | None = None, fetch: Callable[..., object] | None = None):
+    sleep, fetch = sleep or time.sleep, fetch or retrieve
+    out, version = [], None
+    for index, request in enumerate(requests):
+        stem = cache_stem(cache, digest=digest, index=request["chunk"])
+        if from_cache:
+            got = grid.read_cached(request, stem)
+        else:
+            if index:
+                sleep(grid.REQUEST_INTERVAL_SECONDS)
+            stem.parent.mkdir(parents=True, exist_ok=True)
+            got = grid.read_live(request, stem, sleep=sleep, fetch=fetch)
+        response = grid.split(got.payload, query=request["query"])
+        version = grid.hold(response, request, center=CENTER, version=version)
+        out.append((request, got, response))
+        print(f"  {request['request_id']}: {len(response.data_rows)} instants, interface {version}, "
+              f"resource {got.resource_sha256[:12]}... ({got.kind})", flush=True)
+    return out, version
+
+
+def rows(answered, points: list[Point]) -> list[dict]:
+    """The grid's rows, each with its instant's bits beside it."""
+    by_key = {bits(p.jd_tdb): p for p in points}
+    out = []
+    for row in grid.rows_for(answered, center=CENTER):
+        p = by_key.pop(row["jd_tdb_bits"])
+        out.append({**row, "stencil": p.side, **patterned("tt_parts", list(p.tt_parts)),
+                    **patterned("lattice_jd_tdb", p.parent_jd), **patterned("lattice_tt_parts", list(p.parent_parts)),
+                    **patterned("delta_t", p.delta_t), "reasons": list(p.reasons)})
+    if by_key:
+        raise Refusal(f"{len(by_key)} stencil instants have no row")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--lattice", required=True, type=Path)
+    parser.add_argument("--lattice-sha256", required=True)
+    parser.add_argument("--reading", required=True, help=f"one of {sorted(READINGS)}")
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--budget-row", required=True, help="⚠ the consumer's row id, given exactly")
+    parser.add_argument("--cache", default=HERE.parent / "cache", type=Path)
+    parser.add_argument("--from-cache", action="store_true")
+    parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--tt-parts", type=Path, help=f"with --reading {GIVEN}: the time-argument file")
+    parser.add_argument("--tt-parts-sha256")
+    parser.add_argument("--tt-parts-produced-by", help="who produced the file, as its producer states it")
+    parser.add_argument("--tt-parts-conversion", help="the conversion the file made, as a token")
+    args = parser.parse_args(argv)
+    tt_options = (args.tt_parts, args.tt_parts_sha256, args.tt_parts_produced_by, args.tt_parts_conversion)
+    if args.reading == GIVEN:
+        if any(x is None for x in tt_options):
+            raise Refusal(f"--reading {GIVEN} needs --tt-parts, --tt-parts-sha256, --tt-parts-produced-by and "
+                          "--tt-parts-conversion")
+        for text, what in ((args.tt_parts_produced_by, "--tt-parts-produced-by"),
+                           (args.tt_parts_conversion, "--tt-parts-conversion")):
+            if not text or text != text.strip():
+                raise Refusal(f"{what} is empty or padded")
+    elif any(x is not None for x in tt_options):
+        # ⛔ Given beside a split reading, they would be read by nothing: refused, never ignored.
+        raise Refusal(f"the --tt-parts options are refused with the reading {args.reading!r}")
+    if not args.budget_row or args.budget_row != args.budget_row.strip():
+        raise Refusal(f"the row id {args.budget_row!r} is empty or padded")
+    generator = None if args.plan_only else generator_for(HERE / Path(SCRIPT).name)
+    print(describe_reserved_names())
+    found = lattice(args.lattice, args.lattice_sha256)
+    given = (given_parts(args.tt_parts, args.tt_parts_sha256, found) if args.reading == GIVEN else None)
+    points = stencil(found, reading=args.reading, given=given)
+    digest = grid.epoch_set_digest([p.epoch() for p in points])
+    requests = plan(points)
+    print(f"{len(found)} lattice instants, {len(points)} stencil instants (set {digest[:16]}), {len(requests)} "
+          f"requests; reading {args.reading}; as {USER_AGENT}", flush=True)
+    if args.plan_only:
+        return 0
+    values_path, record_path = args.out / VALUES_PATH, args.out / ACQUISITION_PATH
+    for path in (values_path, record_path):
+        if path.exists():
+            raise Refusal(f"{path} exists; a record is never overwritten")
+    answered, version = read(requests, cache=args.cache, digest=digest, from_cache=args.from_cache)
+    kind = "cache_read" if args.from_cache else "live_request"
+    first = answered[0][2]
+    section = f"state_{grid.CORRECTION_SLUGS[CORRECTION]}"
+    header = Header(
+        fixture_kind="numeric_pin", reference="R1", generator=generator, generated=today(),
+        title="Mercury's apparent geocentric ICRF state at the two stencil points around each lattice instant",
+        oracle={
+            "publisher": "JPL Solar System Dynamics", "service": "Horizons", "endpoint": service.ENDPOINT,
+            "user_agent": USER_AGENT, "interface": {"source": grid.EXPECTED_INTERFACE_SOURCE, "version": version},
+            "acquired_on": sorted({g.acquired_on for _r, g, _s in answered}),
+            "solutions_that_answered": sorted({s.service_state["target_solution"] for _r, _g, s in answered}),
+            "the_service_on_each_correction": [
+                {"vec_corr": CORRECTION, "output_type": first.stated["output_type"],
+                 "aberrations_and_corrections": first.correction_paragraph}],
+            "time_scale_statement": first.time_statement,
+        },
+        request={
+            "endpoint": service.ENDPOINT, "user_agent": USER_AGENT,
+            "common_query": [{"parameter": k, "value": v} for k, v in sorted(grid.COMMON_QUERY.items())],
+            "center": {"command": CENTER, **grid.CENTERS[CENTER]}, "targets": [dict(TARGET)],
+            "corrections": [{"vec_corr": CORRECTION, "documented_as": grid.CORRECTIONS[CORRECTION]}],
+            "lattice": {"sha256": args.lattice_sha256, "count": len(found),
+                        "set_sha256": grid.epoch_set_digest([grid.Epoch(jd_tdb=p.jd, reasons=[]) for p in found])},
+            "reading": {"token": args.reading, "words": READINGS[args.reading]["words"],
+                        **({"time_argument_file": {"sha256": args.tt_parts_sha256, "count": len(given),
+                                                   "produced_by": args.tt_parts_produced_by,
+                                                   "conversion": args.tt_parts_conversion}} if given else {})},
+            "stencil": {"rule": STENCIL_RULE, **patterned("step_days", STEP_DAYS)},
+            "instants": {"count": len(points), "set_sha256": digest, "chunk_size": grid.CHUNK_SIZE},
+            "queries": [{"request_id": r["request_id"], "query": [{"parameter": k, "value": v}
+                                                                  for k, v in sorted(r["query"].items())],
+                         "resource_sha256": g.resource_sha256} for r, g, _s in answered],
+            "one_at_a_time": True,
+        },
+        classification={section: {"class": "reference_only"}},
+        section_units={section: {"value": list(grid.SECTION_UNITS)}},
+        budget_row=args.budget_row,
+        row_schema={"value": "THE PIN — the nine printed values in `component_order`",
+                    "component_order": list(grid.COMPONENTS),
+                    "jd_tdb": ("the instant asked, as the reading states it — ⚠ display; `jd_tdb_bits` is the value"),
+                    "tt_parts": "the stencil point's two TT parts (day, fraction) — `tt_parts_bits` is the value",
+                    "stencil": "plus | minus: which side of the lattice instant",
+                    "lattice_jd_tdb": "the lattice instant the point stands beside, as the lattice file gives it",
+                    "lattice_tt_parts": "that lattice instant's two TT parts, by the reading named",
+                    "delta_t": "the pair's represented difference, fraction+ - fraction-, in days"},
+        summary={"rows": sum(len(s.data_rows) for _r, _g, s in answered), "requests": len(answered),
+                 "host": host_record()},
+        notes=["⛔ No rate is formed here: the rows are states at stencil instants.",
+               "⛔ No conversion between time scales is made here; the reading named relates the parts to the instant.",
+               service.REPRODUCIBILITY_CONDITION, service.ACQUISITION_LIMIT],
+    )
+    written = write_jsonl(values_path, header, rows(answered, points))
+    values_sha256 = hashlib.sha256(values_path.read_bytes()).hexdigest()
+    record = grid.build_acquisition_header(kind=kind, values_sha256=values_sha256, generator=generator,
+                                           version=version)
+    record = dataclasses.replace(record, title="How the states at the stencil points were obtained",
+                                 oracle={**record.oracle, "values_file": {"path": VALUES_PATH,
+                                                                          "sha256": values_sha256}})
+    write_jsonl(record_path, record, grid.acquisition_rows(answered, kind=kind))
+    print(f"wrote {written} rows -> {values_path} (sha256 {values_sha256[:16]}...); record ({kind}) -> {record_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (Refusal, ServiceFormatError, AcquisitionError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        raise SystemExit(2)

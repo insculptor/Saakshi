@@ -52,6 +52,7 @@ Usage (a clean tree, the pinned libraries of ``requirements.txt``):
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -165,11 +166,19 @@ def grid_instants(values_path: Path, expected_sha256: str) -> list[float]:
     return sorted(seen.values())
 
 
-def et_seconds(jd: float) -> float:
-    """TDB seconds past J2000 for a Julian date — ⛔ refused unless the conversion is exact both ways."""
+#: ⭐ The steps of TDB an instant handed to CSPICE may be a whole number of, by the token the command line names.
+#: One second unless half a second is named (the two instants around a lattice instant at 2^-8 day lie on half
+#: seconds). ⛔ Either way the conversion is exact both ways.
+ET_STEPS: dict[str, float] = {"1": 1.0, "0.5": 0.5}
+
+
+def et_seconds(jd: float, *, step: float = 1.0) -> float:
+    """TDB seconds past J2000 for a Julian date — ⛔ refused unless the conversion is exact both ways and a whole
+    number of ``step`` seconds."""
     et = (jd - J2000) * SECONDS_PER_DAY
-    if not math.isfinite(et) or et != math.floor(et) or et / SECONDS_PER_DAY + J2000 != jd:
-        raise Refusal(f"JD {jd!r} does not convert exactly to whole TDB seconds past J2000")
+    if not math.isfinite(et) or et / step != math.floor(et / step) or et / SECONDS_PER_DAY + J2000 != jd:
+        unit = "TDB seconds" if step == 1.0 else f"{step!r}-second steps of TDB"
+        raise Refusal(f"JD {jd!r} does not convert exactly to whole {unit} past J2000")
     return et
 
 
@@ -272,13 +281,13 @@ def covering(pairs: Mapping[tuple[int, int], Layout], needed: Sequence[tuple[int
     return all(pairs[pair].covers(jd) for pair in needed)
 
 
-def grid_points(instants: Sequence[float], lo: float, hi: float) -> list[Point]:
+def grid_points(instants: Sequence[float], lo: float, hi: float, *, step: float = 1.0) -> list[Point]:
     """Every point relative to the solar-system barycentre, and every point but the Earth relative to the geocentre."""
     out: list[Point] = []
     for index, jd in enumerate(instants):
         if not lo <= jd <= hi:
             raise Refusal(f"grid instant {jd!r} is outside the window [{lo!r}, {hi!r}]")
-        et_seconds(jd)
+        et_seconds(jd, step=step)
         for target in TARGETS:
             for centre in CENTRES:
                 if target != centre:
@@ -347,7 +356,7 @@ def read_layouts(path: Path) -> list[Layout]:
 class Readers:
     """CSPICE and jplephem, both on one file. ⛔ CSPICE's pool holds this file and nothing else."""
 
-    def __init__(self, path: Path, pairs: Mapping[tuple[int, int], Layout]) -> None:
+    def __init__(self, path: Path, pairs: Mapping[tuple[int, int], Layout], *, step: float = 1.0) -> None:
         import spiceypy as sp
         from jplephem.spk import SPK
 
@@ -358,13 +367,14 @@ class Readers:
             raise Refusal(f"the CSPICE pool holds {sp.ktotal('ALL')} files, not one")
         self._spk = SPK.open(str(path))
         self._parent = parents(pairs)
+        self._step = step
 
     def close(self) -> None:
         self._spk.close()
         self._sp.kclear()
 
     def cspice(self, target: int, centre: int, jd: float) -> tuple[float, ...]:
-        state, _light_time = self._sp.spkgeo(target, et_seconds(jd), "J2000", centre)
+        state, _light_time = self._sp.spkgeo(target, et_seconds(jd, step=self._step), "J2000", centre)
         return tuple(float(v) for v in state)
 
     def jplephem(self, target: int, centre: int, jd: float) -> tuple[float, ...]:
@@ -628,10 +638,23 @@ ROW_SCHEMA = {
 }
 
 
+def stepped(grid: Mapping[str, Any], step: float) -> tuple[dict[str, Any], Mapping[str, str]]:
+    """The grid's entry and the row schema for a step. ⭐ Only a step other than one second changes either: the
+    default's header bytes are as before."""
+    if step == 1.0:
+        return dict(grid), ROW_SCHEMA
+    words = ROW_SCHEMA["jd_tdb"].replace("as whole TDB seconds past J2000",
+                                         f"as a whole number of {step!r}-second steps of TDB past J2000")
+    if words == ROW_SCHEMA["jd_tdb"]:
+        raise Refusal("the row schema's words for the instant no longer name whole seconds; restate the step")
+    return {**grid, "instant_step_seconds": step}, {**ROW_SCHEMA, "jd_tdb": words}
+
+
 def build_header(*, stratum: str, generator, pins: Mapping[str, Any], kernels: Mapping[str, Path],
                  indexed: Mapping[str, Mapping[tuple[int, int], Layout]], libraries: Mapping[str, str],
                  toolkit: str, lo: float, hi: float, grid: Mapping[str, Any], edges: Mapping[str, Any],
-                 summary: Mapping[str, Any], readers: Sequence[Mapping[str, Any]], budget_row: str) -> Header:
+                 summary: Mapping[str, Any], readers: Sequence[Mapping[str, Any]], budget_row: str,
+                 row_schema: Mapping[str, str] = ROW_SCHEMA) -> Header:
     return Header(
         fixture_kind="numeric_pin",
         reference="R2",
@@ -684,7 +707,7 @@ def build_header(*, stratum: str, generator, pins: Mapping[str, Any], kernels: M
         },
         classification={name: {"class": "reference_only"} for name, _u, _p in SECTIONS},
         budget_row=budget_row,
-        row_schema=ROW_SCHEMA,
+        row_schema=row_schema,
         summary={**summary, "readers": list(readers), "host": host_record()},
         notes=[
             "Every state is geometric: no light-time, no aberration, no deflection, no frame beyond the files' own.",
@@ -705,7 +728,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     for name in ("--kernels", "--kernel-terms", "--grid-values", "--grid-values-sha256", "--budget-row", "--out"):
         parser.add_argument(name, required=True)
+    parser.add_argument("--et-step-seconds", choices=sorted(ET_STEPS), default="1",
+                        help="the TDB step every grid instant is a whole number of (default one second)")
     args = parser.parse_args(argv)
+    step = ET_STEPS[args.et_step_seconds]
     print(describe_reserved_names())
     try:
         generator = generator_for(Path(__file__))
@@ -726,12 +752,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         indexed = check_structures({key: read_layouts(kernels[key]) for key, _name, _fit in FILES})
         lo, hi = window(indexed)
-        points = grid_points(instants, lo, hi)
+        points = grid_points(instants, lo, hi, step=step)
         edges, reasons = edge_points(indexed, lo, hi)
         points += edges
         print(f"window [{lo!r}, {hi!r}]; {len(instants)} grid instants; {len(points) - len(edges)} grid points; "
               f"{len(edges)} record-edge points")
-        readings = measure(kernels, indexed, points)
+        readings = measure(kernels, indexed, points, open_readers=functools.partial(Readers, step=step))
     except (Refusal, KernelIdentityError, OSError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
@@ -741,6 +767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     toolkit = sp.tkvrsn("TOOLKIT")
     grid = {"values_sha256": args.grid_values_sha256, "instants": len(instants),
             "rule": "the distinct jd_tdb of the values file named by its sha256, each checked against its bits"}
+    grid, row_schema = stepped(grid, step)
     edge_instants = len({point.jd for point in edges})
     edge_rule = {"instants": edge_instants, "points": len(edges),
                  "rule": "every record boundary of every segment of every file, the outer ends of its first and last "
@@ -751,7 +778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         header = build_header(stratum=stratum, generator=generator, pins=pins, kernels=kernels, indexed=indexed,
                               libraries=libraries, toolkit=toolkit, lo=lo, hi=hi, grid=grid, edges=edge_rule,
                               summary=summary, readers=reader_summary(points, readings, stratum),
-                              budget_row=args.budget_row)
+                              budget_row=args.budget_row, row_schema=row_schema)
         path = out_dir / output
         written = write_jsonl(path, header, iter_rows(points, readings, reasons, stratum),
                               declared_sections=[name for name, _u, _p in SECTIONS])

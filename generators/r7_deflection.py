@@ -234,11 +234,13 @@ def change(minuend: Sequence[float], subtrahend: Sequence[float]) -> list[float]
 # ======================================================================================
 
 
-def read_elements(path: Path, expected: str) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
+def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
+                  ) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
     """The values file's ``state_lt_s`` elements ``(target, jd_tdb)`` in its own order, by its digest.
 
     ⛔ Refused unless the file is the one named, every ``jd_tdb`` is its pattern's number, no element repeats, and the
-    elements are every target of :data:`TARGETS` at every instant, target by target in that order, instants ascending.
+    elements are every target of ``targets`` (default :data:`TARGETS`) at every instant, target by target in that
+    order, instants ascending.
     Returns the elements, the ``epoch_id`` of each instant's pattern (``e000`` ... ascending), and the source.
     """
     data = path.read_bytes()
@@ -265,8 +267,8 @@ def read_elements(path: Path, expected: str) -> tuple[list[tuple[int, float]], d
         seen.add((target, pattern))
         elements.append((target, jd))
     instants = sorted({jd for _, jd in elements})
-    if elements != [(t, jd) for t in TARGETS for jd in instants]:
-        raise Refusal(f"the values file's state_lt_s rows are not every target of {list(TARGETS)} at each of its "
+    if elements != [(t, jd) for t in targets for jd in instants]:
+        raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at each of its "
                       "instants, target by target in that order, instants ascending")
     epoch_ids = {bits(jd): f"e{k:03d}" for k, jd in enumerate(instants)}
     gen = header.get("generator", {})
@@ -473,12 +475,26 @@ def records(elements: list[dict[str, Any]], proper: dict[int, list[float]], epoc
     return rows, disc
 
 
+def chosen_targets(text: str) -> tuple[int, ...]:
+    """⛔ Refused unless every code is one of :data:`TARGETS`, none repeats, and they keep that table's order."""
+    try:
+        codes = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        raise Refusal(f"--targets {text!r} is not a comma-separated list of integer codes") from None
+    if not codes or any(c not in TARGETS for c in codes) or list(codes) != [t for t in TARGETS if t in codes]:
+        raise Refusal(f"--targets {text!r} is not a subsequence of {list(TARGETS)}")
+    return codes
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--kernel", "--gm", "--radii", "--instants", "--sofa-build", "--sofa-source", "--out"):
         parser.add_argument(name, required=True, type=Path)
     parser.add_argument("--instants-sha256", required=True)
+    parser.add_argument("--targets", default=",".join(str(t) for t in TARGETS),
+                        help="the targets the values file holds, in its order: a subsequence of the ten (default all)")
     args = parser.parse_args(argv)
+    targets = chosen_targets(args.targets)
     import spiceypy as sp  # noqa: PLC0415
 
     generator = generator_for(HERE / Path(SCRIPT).name)
@@ -487,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         raise Refusal(f"{args.out / VALUES_PATH} exists; a record is never overwritten")
     pin = verify(args.kernel)
     build = frame.read_build(args.sofa_build, args.sofa_source)
-    element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256)
+    element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256, targets=targets)
     try:
         consts = constants(args.gm, args.radii, sp)
         elements = geometry(element_keys, args.kernel, consts, sp)
@@ -532,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
             "host": host_record(),
         },
         request={"instants": {"from": source["file_sha256"], "count": source["count"]},
-                 "targets": list(TARGETS), "deflectors": [d["id"] for d in DEFLECTORS],
+                 "targets": list(targets), "deflectors": [d["id"] for d in DEFLECTORS],
                  "regenerate": f"{SCRIPT} --kernel <de440s.bsp> --gm <gm_de440.tpc> --radii <pck00011.tpc> "
                                "--instants <geocentric values file> --instants-sha256 <hex> --sofa-build <dir> "
                                "--sofa-source <dir> --out <dir>"},
@@ -552,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
             "deflector_states": "per deflector, NAIF ascending: applied | not_applicable_own_system | "
                                 "ray_inside_disc | not_computed, with its geometry where applied or inside the disc",
         },
-        summary={**counts, "instants": source["count"], "targets": len(TARGETS)},
+        summary={**counts, "instants": source["count"], "targets": len(targets)},
         notes=NOTES,
     )
     written = write_jsonl(args.out / VALUES_PATH, header, rows, declared_sections=list(SECTIONS))

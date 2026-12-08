@@ -36,7 +36,7 @@ Usage:
     python generators/r7_frame_of_date.py at-tt --sofa-build DIR --sofa-source DIR --sofa-tarball FILE \\
         --licence FILE --terms-page FILE --grid-values FILE --grid-values-sha256 HEX --instants FILE \\
         --instants-sha256 HEX --instants-produced-by TEXT --instants-conversion TOKEN \\
-        --obliquity-budget-row ID --obliquity-band BAND --out DIR
+        (--obliquity-budget-row ID --obliquity-band BAND | --frame-only) --out DIR
     <a python with pyerfa> generators/r7_frame_of_date.py bit-identity --fixture FILE --fixture-sha256 HEX \\
         --sofa-build DIR --sofa-source DIR --control-build DIR --out DIR
 """
@@ -435,13 +435,19 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
     for path in (args.out / FRAME_AT_TT_PATH, args.out / OBLIQUITY_AT_TT_PATH):
         if path.exists():
             raise Refusal(f"{path} exists; a record is never overwritten")
-    if not args.obliquity_budget_row or args.obliquity_budget_row != args.obliquity_budget_row.strip():
-        raise Refusal(f"the row id {args.obliquity_budget_row!r} is empty or padded")
-    if not _PLAIN_DECIMAL.fullmatch(args.obliquity_band):
-        raise Refusal(f"the band {args.obliquity_band!r} is not a plain decimal number")
-    band = float(args.obliquity_band)
-    if not band > 0.0 or band == float("inf"):
-        raise Refusal(f"the band {args.obliquity_band!r} is not a positive finite number")
+    frame_only = bool(getattr(args, "frame_only", False))
+    if frame_only:
+        # ⛔ A row or a band given beside --frame-only would be read by nothing: refused, never ignored.
+        if args.obliquity_budget_row is not None or args.obliquity_band is not None:
+            raise Refusal("--frame-only writes no obliquity file; a row id or a band given with it is refused")
+    else:
+        if not args.obliquity_budget_row or args.obliquity_budget_row != args.obliquity_budget_row.strip():
+            raise Refusal(f"the row id {args.obliquity_budget_row!r} is empty or padded")
+        if args.obliquity_band is None or not _PLAIN_DECIMAL.fullmatch(args.obliquity_band):
+            raise Refusal(f"the band {args.obliquity_band!r} is not a plain decimal number")
+        band = float(args.obliquity_band)
+        if not band > 0.0 or band == float("inf"):
+            raise Refusal(f"the band {args.obliquity_band!r} is not a positive finite number")
     for text, what in ((args.instants_produced_by, "--instants-produced-by"),
                        (args.instants_conversion, "--instants-conversion")):
         if not text or text != text.strip():
@@ -507,7 +513,6 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
              "⭐ Every model received the two TT parts the named file gives for the instant, unchanged and checked "
              "unchanged in every answer; ⛔ the conversion that produced them is its producer's, recorded as named "
              "and not checked here."]
-    written = {}
     frame_rows = at_tt_rows(instants, answers, sections=FRAME_SECTIONS)
     frame = Header(
         fixture_kind="numeric_pin", reference="R7", generator=generator, generated=today(),
@@ -519,6 +524,8 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
         summary={"rows_by_section": {s: len(instants) for s in FRAME_SECTIONS}, "instants": len(instants)},
         notes=[*notes, "⛔ reference_only, with no band and no budget row."],
     )
+    if frame_only:
+        return _write_pair(args.out, ((FRAME_AT_TT_PATH, frame, frame_rows, FRAME_SECTIONS),))
     obliquity_rows = at_tt_rows(instants, answers, sections=OBLIQUITY_SECTIONS, unit_on=OBLIQUITY_COMPARED)
     classification: dict[str, dict[str, Any]] = {s: {"class": "reference_only"} for s in OBLIQUITY_SECTIONS}
     classification[OBLIQUITY_COMPARED] = {"class": "tolerance", "band": args.obliquity_band,
@@ -539,16 +546,20 @@ def cmd_at_tt(args: argparse.Namespace) -> int:
         summary={"rows_by_section": {s: len(instants) for s in OBLIQUITY_SECTIONS}, "instants": len(instants)},
         notes=[*notes, "⚠ The band and the row are the consumer's, declared as given; ⛔ neither is a measurement."],
     )
-    pair = ((FRAME_AT_TT_PATH, frame, frame_rows, FRAME_SECTIONS),
-            (OBLIQUITY_AT_TT_PATH, obliquity, obliquity_rows, OBLIQUITY_SECTIONS))
-    # ⛔ The two files are one run's: both are held to the contract before either is written, so a refusal never
-    #    leaves one of the pair alone on disk.
+    return _write_pair(args.out, ((FRAME_AT_TT_PATH, frame, frame_rows, FRAME_SECTIONS),
+                                  (OBLIQUITY_AT_TT_PATH, obliquity, obliquity_rows, OBLIQUITY_SECTIONS)))
+
+
+def _write_pair(out: Path, pair) -> int:
+    """⛔ The files are one run's: every one is held to the contract before any is written, so a refusal never
+    leaves one of them alone on disk."""
+    written = {}
     for path, header, rows, sections in pair:
-        check_jsonl(args.out / path, header, rows, declared_sections=list(sections))
+        check_jsonl(out / path, header, rows, declared_sections=list(sections))
     for path, header, rows, sections in pair:
-        written[path] = write_jsonl(args.out / path, header, rows, declared_sections=list(sections))
+        written[path] = write_jsonl(out / path, header, rows, declared_sections=list(sections))
     for path, count in written.items():
-        print(f"wrote {count} rows -> {args.out / path} (sha256 {sha256_file(args.out / path)[:16]}...)")
+        print(f"wrote {count} rows -> {out / path} (sha256 {sha256_file(out / path)[:16]}...)")
     return 0
 
 
@@ -688,9 +699,13 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("--sofa-build", "--sofa-source", "--sofa-tarball", "--licence", "--terms-page", "--grid-values",
                  "--instants", "--out"):
         t.add_argument(name, required=True, type=Path)
-    for name in ("--grid-values-sha256", "--instants-sha256", "--instants-produced-by", "--instants-conversion",
-                 "--obliquity-budget-row", "--obliquity-band"):
+    for name in ("--grid-values-sha256", "--instants-sha256", "--instants-produced-by", "--instants-conversion"):
         t.add_argument(name, required=True)
+    # ⭐ Required unless --frame-only, and refused with it (checked in the command).
+    t.add_argument("--obliquity-budget-row")
+    t.add_argument("--obliquity-band")
+    t.add_argument("--frame-only", action="store_true",
+                   help="write the frame file alone: no obliquity file, so no row id and no band")
     args = parser.parse_args(argv)
     commands = {"fixture": cmd_fixture, "bit-identity": cmd_bit_identity, "at-tt": cmd_at_tt}
     return commands[args.command](args)
