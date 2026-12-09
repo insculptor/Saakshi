@@ -1,0 +1,192 @@
+"""The frame's time argument at the rate stencil's points: the hand-off's TT parts, held to the values file's points.
+
+Stand-in files only: two lattice instants, four points, a hand-off whose parts have the shape the consumer's own
+conversion gives (the day part the point itself, a small fraction).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "generators" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+st = _load("r7_frame_stencil_tt")
+r7 = _load("r7_frame_of_date")
+
+from saakshi.fixture import bits  # noqa: E402
+
+LATTICE = (2461096.1875, 2461096.25)
+H = 2.0 ** -8
+FRACTION = -1.4907739277402946e-08
+
+
+def _points():
+    for tk in LATTICE:
+        for side, sign in (("minus", -1), ("plus", 1)):
+            yield tk, side, tk + sign * H
+
+
+def _write(path: Path, rows: list[dict]) -> str:
+    path.write_text("".join(json.dumps(r) + "\n" for r in [{"record": "header"}, *rows]))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _values(tmp_path: Path, mutate=None) -> tuple[Path, str]:
+    rows = [{"record": "row", "section": "state_lt_s", "jd_tdb": p, "jd_tdb_bits": bits(p), "stencil": side,
+             "lattice_jd_tdb": tk, "lattice_jd_tdb_bits": bits(tk)} for tk, side, p in _points()]
+    if mutate:
+        mutate(rows)
+    path = tmp_path / "values.jsonl"
+    return path, _write(path, rows)
+
+
+def _hand_off(tmp_path: Path, mutate=None, name: str = "hand-off.jsonl") -> tuple[Path, str]:
+    rows = [{"record": "row", "jd_tdb": p, "jd_tdb_bits": bits(p), "tt_parts": [p, FRACTION * (1 + k)],
+             "tt_parts_bits": [bits(p), bits(FRACTION * (1 + k))], "parent_jd_tdb_bits": bits(tk), "side": side,
+             "tdb_round_trip_one_double_bits": bits(p)} for k, (tk, side, p) in enumerate(_points())]
+    if mutate:
+        mutate(rows)
+    path = tmp_path / name
+    return path, _write(path, rows)
+
+
+def _form(tmp_path: Path, values=None, hand_off=None):
+    v, vs = values or _values(tmp_path)
+    h, hs = hand_off or _hand_off(tmp_path)
+    return st.form_rows(v, vs, h, hs)
+
+
+def test_form_writes_the_hand_offs_parts_and_at_tt_reads_them(tmp_path: Path) -> None:
+    rows = _form(tmp_path)
+    assert [r["jd_tdb"] for r in rows] == sorted(p for _, _, p in _points())
+    given = {r["jd_tdb_bits"]: r for r in json.loads("[" + ",".join(
+        (tmp_path / "hand-off.jsonl").read_text().splitlines()[1:]) + "]")}
+    for row in rows:
+        assert row["tt_parts_bits"] == given[row["jd_tdb_bits"]]["tt_parts_bits"]
+        assert row["tt_parts_bits"][0] == row["jd_tdb_bits"]
+    path = st.write_time_argument(tmp_path / "out", {"record": "header"}, rows)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    instants = r7.given_tt(path, digest, sorted(p for _, _, p in _points()))
+    assert [i["tt_parts_bits"] for i in instants] == [r["tt_parts_bits"] for r in rows]
+    with pytest.raises(st.Refusal, match="never overwritten"):
+        st.write_time_argument(tmp_path / "out", {"record": "header"}, rows)
+
+
+def test_digests_are_held(tmp_path: Path) -> None:
+    v, vs = _values(tmp_path)
+    h, hs = _hand_off(tmp_path)
+    with pytest.raises(st.Refusal, match="values file's sha256"):
+        st.form_rows(v, "0" * 64, h, hs)
+    with pytest.raises(st.Refusal, match="hand-off's sha256"):
+        st.form_rows(v, vs, h, "0" * 64)
+
+
+def _set(index: int, key: str, value):
+    def mutate(rows):
+        rows[index][key] = value
+    return mutate
+
+
+@pytest.mark.parametrize("mutate, why", [
+    (_set(0, "jd_tdb_bits", bits(LATTICE[0] - 2 * H)), "lattice instant minus 2"),
+    (_set(1, "stencil", "minus"), "lattice instant minus 2"),
+    (_set(0, "stencil", "both"), "no point, lattice instant and side"),
+    (lambda rows: rows.append(dict(rows[0], lattice_jd_tdb_bits=bits(LATTICE[0] - 2 * H), stencil="plus")),
+     "two lattice instants or sides"),
+    (lambda rows: rows.clear(), "names no point"),
+])
+def test_values_points_are_their_lattice_instant_plus_or_minus_the_step(tmp_path: Path, mutate, why) -> None:
+    with pytest.raises(st.Refusal, match=why):
+        _form(tmp_path, values=_values(tmp_path, mutate))
+
+
+@pytest.mark.parametrize("mutate, why", [
+    (lambda rows: rows.pop(2), "no row for 1 of the 4"),
+    (lambda rows: rows.append(dict(rows[0])), "a second row for one point"),
+    (lambda rows: rows.append(dict(rows[0], jd_tdb=LATTICE[1] + 2 * H, jd_tdb_bits=bits(LATTICE[1] + 2 * H))),
+     "does not name"),
+    (_set(0, "side", "plus"), "another lattice instant or side"),
+    (_set(0, "parent_jd_tdb_bits", bits(LATTICE[1])), "another lattice instant or side"),
+    (lambda rows: rows[0].update(tt_parts=[LATTICE[0], FRACTION], tt_parts_bits=[bits(LATTICE[0]), bits(FRACTION)]),
+     "not the point's own pattern"),
+    (_set(0, "tt_parts_bits", [bits(LATTICE[0]), bits(FRACTION)]), "different numbers"),
+    (_set(0, "jd_tdb", LATTICE[0]), "jd_tdb and its pattern"),
+    (_set(0, "tt_parts", [LATTICE[0] - H]), "not two TT parts"),
+    (_set(0, "tdb_round_trip_one_double_bits", bits(LATTICE[0])), "round trip is not the point"),
+])
+def test_hand_off_rows_are_held_to_the_points(tmp_path: Path, mutate, why) -> None:
+    with pytest.raises(st.Refusal, match=why):
+        _form(tmp_path, hand_off=_hand_off(tmp_path, mutate))
+
+
+@pytest.mark.parametrize("zero", [0.0, -0.0])
+def test_the_tdb_point_itself_is_refused(tmp_path: Path, zero: float) -> None:
+    def mutate(rows):
+        rows[0]["tt_parts"] = [rows[0]["jd_tdb"], zero]
+        rows[0]["tt_parts_bits"] = [rows[0]["jd_tdb_bits"], bits(zero)]
+    with pytest.raises(st.Refusal, match="the TDB point itself"):
+        _form(tmp_path, hand_off=_hand_off(tmp_path, mutate))
+
+
+def _frame(tmp_path: Path, mutate=None) -> tuple[Path, str]:
+    h, _ = _hand_off(tmp_path)
+    given = [json.loads(line) for line in h.read_text().splitlines()[1:]]
+    rows = [{"record": "row", "section": section, "jd_tdb_bits": g["jd_tdb_bits"], "tt_parts_bits": g["tt_parts_bits"]}
+            for section in ("mean_obliquity", "nutation") for g in given]
+    if mutate:
+        mutate(rows)
+    path = tmp_path / "frame.jsonl"
+    return path, _write(path, rows)
+
+
+def test_hold_passes_the_hand_offs_parts_on_every_row(tmp_path: Path) -> None:
+    f, fs = _frame(tmp_path)
+    h, hs = _hand_off(tmp_path, name="h2.jsonl")
+    assert st.hold(f, fs, h, hs) == {"mean_obliquity": 4, "nutation": 4}
+
+
+def _flip_fraction(rows):
+    rows[5]["tt_parts_bits"] = [rows[5]["tt_parts_bits"][0], format(int(rows[5]["tt_parts_bits"][1], 16) ^ 1, "016x")]
+
+
+@pytest.mark.parametrize("mutate, why", [
+    (_flip_fraction, "not the hand-off's"),
+    (lambda rows: rows.pop(), "holds 3 of the hand-off's 4"),
+    (lambda rows: rows.append(dict(rows[0])), "a second row for one point"),
+    (_set(0, "jd_tdb_bits", bits(LATTICE[0])), "does not name"),
+    (lambda rows: rows.clear(), "no row"),
+])
+def test_hold_refuses_a_frame_row_off_the_hand_off(tmp_path: Path, mutate, why) -> None:
+    f, fs = _frame(tmp_path, mutate)
+    h, hs = _hand_off(tmp_path, name="h2.jsonl")
+    with pytest.raises(st.Refusal, match=why):
+        st.hold(f, fs, h, hs)
+    with pytest.raises(st.Refusal, match="frame file's sha256"):
+        st.hold(f, "0" * 64, h, hs)
+
+
+@pytest.mark.parametrize("option", ["--tt-parts-produced-by", "--tt-parts-conversion"])
+def test_form_refuses_padded_words(tmp_path: Path, option: str) -> None:
+    v, vs = _values(tmp_path)
+    h, hs = _hand_off(tmp_path)
+    words = {"--tt-parts-produced-by": "x", "--tt-parts-conversion": "y", option: " padded"}
+    argv = ["form", "--values", str(v), "--values-sha256", vs, "--tt-parts", str(h), "--tt-parts-sha256", hs,
+            "--out", str(tmp_path / "out"), *[x for k, w in words.items() for x in (k, w)]]
+    with pytest.raises(st.Refusal, match="empty or padded"):
+        st.main(argv)
