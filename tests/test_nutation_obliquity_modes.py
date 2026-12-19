@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from host_pins import LINUX_X86_64, MACOS_ARM64, host_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "nutation_obliquity_modes.py"
 EPHE = ROOT / "cache" / "ephe"
@@ -30,8 +32,11 @@ EPHE = ROOT / "cache" / "ephe"
 COVERAGE = 'declared_coverage = { start = "1849-12-26T00:00:00", end = "2150-01-22T00:00:00", scale = "TDB" }'
 
 #: ⭐ Every row of the record, every field, pinned so that nothing in it is compared with nothing. ⚠ Host-bound
-#: (macOS arm64, CPython 3.12.11, the library 2.10.03 through its binding 2.10.3.2), as the mean-node record's pins.
-READINGS_DIGEST = "e443b3648193889a3c565e04603517dd91572368ded507ab1cc2e2746631fc62"
+#: (one value per measured host, each host's versions in `host_pins`), as the mean-node record's pins.
+READINGS_DIGEST = {
+    MACOS_ARM64: "e443b3648193889a3c565e04603517dd91572368ded507ab1cc2e2746631fc62",
+    LINUX_X86_64: "1cd7c8a839ea97b91bf1362d955d9b1b29c50baf7538cea924d8b72ffca05f22",
+}
 
 
 def _module():
@@ -428,7 +433,7 @@ def test_its_data_file_pins_are_this_repositorys(emission):
 
 def test_every_row_of_the_record_is_pinned(emission):
     canonical = "".join(json.dumps(r, sort_keys=True, ensure_ascii=True) + "\n" for r in emission["rows"])
-    assert hashlib.sha256(canonical.encode()).hexdigest() == READINGS_DIGEST
+    assert hashlib.sha256(canonical.encode()).hexdigest() == host_pin(READINGS_DIGEST)
 
 
 def test_the_pseudo_body_echoes_where_the_moon_reports(emission):

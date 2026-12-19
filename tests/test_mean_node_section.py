@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from host_pins import LINUX_X86_64, MACOS_ARM64, host_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "mean_node_section.py"
 MODES_SCRIPT = ROOT / "generators" / "mean_node_modes.py"
@@ -35,11 +37,21 @@ IDENTITY_WORD_66 = "bb60c5b3cf3d84612253cc3a984ae799fdf2db9280b9b31136c815e47ccf
 IDENTITY_WORD_2 = "c893013badb8338ed6de303033a6862f0a0564b357da1523f61d6c663bb22ac7"
 
 #: ⭐ The section's values, its nutation twins and its witness readings, as `epoch|bits` lines — pinned so a
-#: reading that moves one bit turns this red. ⚠ Host-bound (macOS arm64), as every pin of a reading here is; the
-#: section's 76 values and twins were measured bit-identical to the mean-node record's own readings of them.
-ROWS_DIGEST = "e740234c8ed2bef8c35e9a0aa6705e7c1fd9e6c8018f124af175ab448b791859"
-TWINS_DIGEST = "004e32739fec7c79b0b8bc7680a5485dca5a802e7be0de588ce5e088c2e822de"
-WITNESS_DIGEST = "9d4f6b6488c161a558914723f0449d302b3176f2bd0ab0e951357d7439c21a91"
+#: reading that moves one bit turns this red. ⚠ Host-bound, one value per measured host
+#: (`host_pins`), as every pin of a reading here is; the section's 76 values and twins were measured bit-identical
+#: to the mean-node record's own readings of them.
+ROWS_DIGEST = {
+    MACOS_ARM64: "e740234c8ed2bef8c35e9a0aa6705e7c1fd9e6c8018f124af175ab448b791859",
+    LINUX_X86_64: "06d8ad24505106cfcb55119d7ff8274ec26af62c37461ef09bde68120756336e",
+}
+TWINS_DIGEST = {
+    MACOS_ARM64: "004e32739fec7c79b0b8bc7680a5485dca5a802e7be0de588ce5e088c2e822de",
+    LINUX_X86_64: "c46e06af924139e23c5eecf54b3bd80567351598decd55589d40eecbb2b77013",
+}
+WITNESS_DIGEST = {
+    MACOS_ARM64: "9d4f6b6488c161a558914723f0449d302b3176f2bd0ab0e951357d7439c21a91",
+    LINUX_X86_64: "d8241c7f5ff7381d3ba49cead17556cb3bceb7e1a2b6aee3ffdb8021cb430fda",
+}
 
 #: The Moon's coverage edge as the survey measures it, as bits.
 MOON_EDGE = ("414225803ff95413", "414225803ff95414", "4143d189ad337022", "4143d189ad337023")
@@ -543,7 +555,8 @@ def test_its_readings_are_the_pinned_ones(emission):
     twins = "".join(f"{c['epoch_id']}|{c['longitude_bits']}\n" for c in controls if c["control"] == "nutation_twin")
     witness = "".join(f"{c['epoch_id']}|{c['configuration']}|{c['returned']}|{c['longitude_bits']}\n"
                       for c in controls if c.get("role") == "witness")
-    assert (_digest(rows), _digest(twins), _digest(witness)) == (ROWS_DIGEST, TWINS_DIGEST, WITNESS_DIGEST)
+    assert (_digest(rows), _digest(twins), _digest(witness)) == (
+        host_pin(ROWS_DIGEST), host_pin(TWINS_DIGEST), host_pin(WITNESS_DIGEST))
 
 
 def test_a_second_emission_into_the_same_place_is_refused(emission):

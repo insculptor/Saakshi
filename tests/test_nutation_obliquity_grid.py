@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from host_pins import LINUX_X86_64, MACOS_ARM64, host_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "nutation_obliquity_grid.py"
 MODES = ROOT / "generators" / "nutation_obliquity_modes.py"
@@ -37,8 +39,11 @@ COVERAGE = 'declared_coverage = { start = "1849-12-26T00:00:00", end = "2150-01-
 SHORT = 'declared_coverage = { start = "1999-11-01T00:00:00", end = "2000-02-01T00:00:00", scale = "TDB" }'
 
 #: ⭐ Every row of the short record, every field, pinned so that nothing in it is compared with nothing. ⚠ Host-bound
-#: (macOS arm64, CPython 3.12.11, the library 2.10.03 through its binding 2.10.3.2), as the modes record's pins.
-READINGS_DIGEST = "f28b5672067083ab02d023b87c4e727f51a50e7d4288f88fcb5c11c0718453ee"
+#: (one value per measured host, each host's versions in `host_pins`), as the modes record's pins.
+READINGS_DIGEST = {
+    MACOS_ARM64: "f28b5672067083ab02d023b87c4e727f51a50e7d4288f88fcb5c11c0718453ee",
+    LINUX_X86_64: "d6a04873917511d2eebf559f2af624946611bb90f07c2daebbba1bb605037431",
+}
 
 
 def _module():
@@ -483,7 +488,7 @@ def test_its_data_file_pins_are_this_repositorys(emission):
 
 def test_every_row_of_the_record_is_pinned(emission):
     canonical = "".join(json.dumps(r, sort_keys=True, ensure_ascii=True) + "\n" for r in emission["rows"])
-    assert hashlib.sha256(canonical.encode()).hexdigest() == READINGS_DIGEST
+    assert hashlib.sha256(canonical.encode()).hexdigest() == host_pin(READINGS_DIGEST)
 
 
 def test_what_the_record_measured(emission):

@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from host_pins import LINUX_X86_64, MACOS_ARM64, host_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "nutation_obliquity_section.py"
 NODE_SCRIPT = ROOT / "generators" / "mean_node_section.py"
@@ -37,10 +39,20 @@ IDENTITY_WORD_2 = "c893013badb8338ed6de303033a6862f0a0564b357da1523f61d6c663bb22
 LIBRARY = ("2.10.03", "pyswisseph", "2.10.3.2")
 
 #: ⭐ The section's six returned values per row, its twins' six and its witness readings, as lines — pinned so a
-#: reading that moves one bit turns this red. ⚠ Host-bound (macOS arm64), as every pin of a reading here is.
-ROWS_DIGEST = "7da3ffb625a99e7d871b1ee50ca6a451c13fc470f6fc0ddc617d72e5882fdb02"
-TWINS_DIGEST = "acb011b932715aa3f1cb7d6129b4dab6baae90af4819b9b5b1785227902d4e3d"
-WITNESS_DIGEST = "9809de760c62670c754f0a4fc13e8b326fd554d1c092d3de8b787bdd0069e476"
+#: reading that moves one bit turns this red. ⚠ Host-bound, one value per measured host
+#: (`host_pins`), as every pin of a reading here is.
+ROWS_DIGEST = {
+    MACOS_ARM64: "7da3ffb625a99e7d871b1ee50ca6a451c13fc470f6fc0ddc617d72e5882fdb02",
+    LINUX_X86_64: "e574991f6d0e8fc56e31eae64ccbbd69375e897d6d1cb59b53e167886c5a2a6d",
+}
+TWINS_DIGEST = {
+    MACOS_ARM64: "acb011b932715aa3f1cb7d6129b4dab6baae90af4819b9b5b1785227902d4e3d",
+    LINUX_X86_64: "acb011b932715aa3f1cb7d6129b4dab6baae90af4819b9b5b1785227902d4e3d",
+}
+WITNESS_DIGEST = {
+    MACOS_ARM64: "9809de760c62670c754f0a4fc13e8b326fd554d1c092d3de8b787bdd0069e476",
+    LINUX_X86_64: "147c5a5edfbd5ef40e1c3f41eebb5d5854637f4b29cd841cf86126f42c15783b",
+}
 
 MOON_EDGE = ("414225803ff95413", "414225803ff95414", "4143d189ad337022", "4143d189ad337023")
 
@@ -621,7 +633,8 @@ def test_its_readings_are_the_pinned_ones(emission):
                     if c["control"] == "nutation_twin")
     witness = "".join(f"{c['epoch_id']}|{c['configuration']}|{c['returned']}|{c['longitude_bits']}\n"
                       for c in controls if c.get("role") == "witness")
-    assert (_digest(rows), _digest(twins), _digest(witness)) == (ROWS_DIGEST, TWINS_DIGEST, WITNESS_DIGEST)
+    assert (_digest(rows), _digest(twins), _digest(witness)) == (
+        host_pin(ROWS_DIGEST), host_pin(TWINS_DIGEST), host_pin(WITNESS_DIGEST))
 
 
 def test_a_second_emission_into_the_same_place_is_refused(emission):

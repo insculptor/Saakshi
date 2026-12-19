@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from host_pins import LINUX_X86_64, MACOS_ARM64, host_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "generators" / "mean_node_modes.py"
 EPHE = ROOT / "cache" / "ephe"
@@ -36,12 +38,18 @@ COVERAGE = 'declared_coverage = { start = "1849-12-26T00:00:00", end = "2150-01-
 #: wrote the configuration's whole word as `requested` while its call received only the ephemeris
 #: bits (`flags & 7`); this generator records the word the call received, so its side is compared
 #: after that mapping, and the mapping is stated wherever the comparison is.
-REPRODUCTION_DIGEST = "581f9f4d307d578d057aac58db7bcc20cb122f85e7b5a817169ca7d9f856550b"
+REPRODUCTION_DIGEST = {
+    MACOS_ARM64: "581f9f4d307d578d057aac58db7bcc20cb122f85e7b5a817169ca7d9f856550b",
+    LINUX_X86_64: "c571d3e3fe731f0205cbb49c00a5d44e58e50d419cfea0472d0be4386bb96a00",
+}
 
 #: ⭐ Every row of the record, every field — the 56 values of the control rows the scoping measurement never
 #: recorded (each body's longitude and the constant read back) among them — pinned so that nothing in the
-#: record is compared with nothing. ⚠ Host-bound, as the pin above.
-READINGS_DIGEST = "8cf244f33ab864e9bf6440b55d0526c66362803ebf0371b080e4286d547b3b51"
+#: record is compared with nothing. ⚠ Host-bound, as the pin above: one value per measured host (`host_pins`).
+READINGS_DIGEST = {
+    MACOS_ARM64: "8cf244f33ab864e9bf6440b55d0526c66362803ebf0371b080e4286d547b3b51",
+    LINUX_X86_64: "c842880aaee350b7cbf64a1e3aa509b3c7b4de9fb64dd71f3bcdcab0f2a0c0fd",
+}
 
 
 def _module():
@@ -376,12 +384,12 @@ def shared_rendering(rows: list[dict]) -> str:
 
 def test_it_reproduces_the_scoping_measurement_bit_for_bit(emission):
     """⭐ Control 1: every reading the generator shares with the 2026-10-26 scoping measurement."""
-    assert shared_rendering(emission["rows"]) == REPRODUCTION_DIGEST
+    assert shared_rendering(emission["rows"]) == host_pin(REPRODUCTION_DIGEST)
 
 
 def test_every_row_of_the_record_is_pinned(emission):
     canonical = "".join(json.dumps(r, sort_keys=True, ensure_ascii=True) + "\n" for r in emission["rows"])
-    assert hashlib.sha256(canonical.encode()).hexdigest() == READINGS_DIGEST
+    assert hashlib.sha256(canonical.encode()).hexdigest() == host_pin(READINGS_DIGEST)
 
 
 def test_the_node_echoes_where_the_moon_reports(emission):
