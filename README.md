@@ -224,6 +224,10 @@ generators/              one script per record; each is a recorder
                              interval, under every request at a subset, tied to the modes record
   nutation_obliquity_section.py  the same pseudo-body's first value through calc as a comparison
                              section, every value carried and read, its three controls at every row
+  sidereal_time_sections.py  Greenwich sidereal time at stated pairs of UT1 and TT: the IAU library's
+                             routines by name, and the ephemeris library's sidtime under both path
+                             conditions, one call per fresh interpreter, with the controls that stand in
+                             for the flag it does not return
   of_date_candidates.py      the frame of date by three implementations of one model set, and the
                              apparent place by two on one kernel; ⛔ a feasibility measurement
   r5_continuity.py           what an earlier implementation answered, before it stops running
@@ -322,6 +326,10 @@ python generators/nutation_obliquity_section.py --ephe-path <directory of .se1 f
     --empty-dir <an empty directory> --profile <a data profile manifest> \
     --survey out/swiss/r3-flag-reporting.jsonl --budget-row <the consumer's row id> \
     --out-dir out/nutation-obliquity-section/
+python generators/sidereal_time_sections.py --sofa-build <dir> --sofa-source <src dir> --sofa-tarball <file> \
+    --licence <copyr.lis> --terms-page <file> --instants <a numeric pin> --instants-sha256 <its digest> \
+    --instants-section <a section holding tt_parts> --ephe-path <directory of .se1 files> \
+    --earlier-readings <a record holding sidtime readings> --earlier-readings-sha256 <its digest> --out <a new directory>
 python generators/probe6b_ffi.py --ephe-path <directory of .se1 files> --out out/
 python generators/utc_conversion.py [--ephe-path <directory of .se1 files>] [--full] > observation.txt
 
