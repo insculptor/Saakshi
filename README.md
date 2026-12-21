@@ -92,7 +92,7 @@ version. What the code imports from it:
 
 | package | what reads it |
 |---|---|
-| `pyswisseph` — the ephemeris binding, a compiled extension imported as `swisseph` | `r3_swiss.py`, `convention_probes.py`, `convention_grid.py`, the mean-node and nutation-obliquity generators, `probe6b_ffi.py`, `utc_conversion.py`, `deployment_capture.py` |
+| `pyswisseph` — the ephemeris binding, a compiled extension imported as `swisseph` | `r3_swiss.py`, `convention_probes.py`, `convention_grid.py`, `house_sections.py`, the mean-node and nutation-obliquity generators, `probe6b_ffi.py`, `utc_conversion.py`, `deployment_capture.py` |
 | `spiceypy` (it bundles the SPICE Toolkit), `jplephem`, `numpy` | the kernel readers: `r2_kernel_states.py`, `inter_de_states.py`, `publisher_testpo.py`. `spiceypy` also serves `r1_horizons.py` and `r1_geocentric_vectors.py`, which read a pinned kernel beside the service |
 | `pypdf` | the textual generators (`r6_*`), where a copy arrives as a PDF and is rendered to text |
 | `gmpy2` (MPFR and GMP, in its wheel), `mpmath` | `math_reference_tables.py`: MPFR is the oracle, mpmath the cross-check |
@@ -228,6 +228,10 @@ generators/              one script per record; each is a recorder
                              routines by name, and the ephemeris library's sidtime under both path
                              conditions, one call per fresh interpreter, with the controls that stand in
                              for the flag it does not return
+  house_sections.py          house cusps in four further sections, by the grid's own child and rows: the
+                             edge of refusal, southern latitudes beside their mirrors, the method that
+                             takes the Sun's declination, and the letter G; with a warm run, a permuted
+                             run and an earlier record's rows read again in a controls file
   of_date_candidates.py      the frame of date by three implementations of one model set, and the
                              apparent place by two on one kernel; ⛔ a feasibility measurement
   r5_continuity.py           what an earlier implementation answered, before it stops running
@@ -330,6 +334,9 @@ python generators/sidereal_time_sections.py --sofa-build <dir> --sofa-source <sr
     --licence <copyr.lis> --terms-page <file> --instants <a numeric pin> --instants-sha256 <its digest> \
     --instants-section <a section holding tt_parts> --ephe-path <directory of .se1 files> \
     --earlier-readings <a record holding sidtime readings> --earlier-readings-sha256 <its digest> --out <a new directory>
+python generators/house_sections.py --ephe-path <directory of .se1 files> \
+    --earlier-readings <a record holding houses_armc readings> --earlier-readings-sha256 <its digest> \
+    --out <a new directory>
 python generators/probe6b_ffi.py --ephe-path <directory of .se1 files> --out out/
 python generators/utc_conversion.py [--ephe-path <directory of .se1 files>] [--full] > observation.txt
 
