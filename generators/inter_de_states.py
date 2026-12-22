@@ -167,9 +167,9 @@ def grid_instants(values_path: Path, expected_sha256: str) -> list[float]:
 
 
 #: ⭐ The steps of TDB an instant handed to CSPICE may be a whole number of, by the token the command line names.
-#: One second unless half a second is named (the two instants around a lattice instant at 2^-8 day lie on half
-#: seconds). ⛔ Either way the conversion is exact both ways.
-ET_STEPS: dict[str, float] = {"1": 1.0, "0.5": 0.5}
+#: One second unless another is named (the two instants around a lattice instant at 2^-8 day lie on half seconds, at
+#: 2^-13 day on 64ths). ⛔ Whichever is named, the conversion is exact both ways.
+ET_STEPS: dict[str, float] = {"1": 1.0, "0.5": 0.5, "0.015625": 0.015625}
 
 
 def et_seconds(jd: float, *, step: float = 1.0) -> float:

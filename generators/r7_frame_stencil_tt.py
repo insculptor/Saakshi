@@ -14,6 +14,7 @@ hand-off file named by its digest and writes the time-argument file that ``r7_fr
   * the round trip the hand-off states (``tdb_round_trip_one_double_bits``) is the point, bit for bit.
 * ``hold``: refused unless every row of the frame file written at those points carries, at its point, the hand-off's
   two TT parts bit for bit, with one row per point in every section and no other row.
+* ⭐ The step is an argument of ``form`` (``--step-exponent n``: 2^-n of a day, 8 unless named); 2^-8 above is then 2^-n.
 * ⛔ Recorder, never explainer. The conversion is the hand-off producer's, recorded as named and not checked here: a
   change below the parts' own resolution is not visible to this instrument.
 * ⛔ A record is never overwritten.
@@ -39,7 +40,7 @@ from saakshi.fixture import bits  # noqa: E402
 from saakshi.provenance import generator_for  # noqa: E402
 
 SCRIPT = "generators/r7_frame_stencil_tt.py"
-STEP_DAYS = 2.0 ** -8
+STEP_EXPONENTS = (8, 13)
 SIDES = {"minus": -1, "plus": 1}
 TIME_ARGUMENT_PATH = Path("standards") / "r7-frame-stencil-time-argument.jsonl"
 RULE = ("jd_tdb = lattice instant +- 2^-8 d (one exact addition, TDB); tt_parts = the hand-off's two TT parts at "
@@ -66,17 +67,18 @@ def _rows(path: Path, expected_sha256: str, what: str) -> list[dict[str, Any]]:
     return [row for row in (json.loads(line) for line in data.decode("utf-8").splitlines()) if row.get("record") == "row"]
 
 
-def stencil_points(values: Path, values_sha256: str) -> dict[str, dict[str, Any]]:
+def stencil_points(values: Path, values_sha256: str, exponent: int = 8) -> dict[str, dict[str, Any]]:
     """The values file's distinct points, by bits: each one's lattice instant and side, the point held to them."""
+    step = 2.0 ** -exponent
     points: dict[str, dict[str, Any]] = {}
     for number, row in enumerate(_rows(values, values_sha256, "values file"), start=1):
         where = f"values row {number}"
         key, parent, side = row.get("jd_tdb_bits"), row.get("lattice_jd_tdb_bits"), row.get("stencil")
         if side not in SIDES or not isinstance(key, str) or not isinstance(parent, str):
             raise Refusal(f"{where}: no point, lattice instant and side")
-        total = _of(parent) + SIDES[side] * STEP_DAYS
-        if Fraction(total) != Fraction(_of(parent)) + SIDES[side] * Fraction(STEP_DAYS) or bits(total) != key:
-            raise Refusal(f"{where}: the point is not its lattice instant {side} 2^-8 d, exactly")
+        total = _of(parent) + SIDES[side] * step
+        if Fraction(total) != Fraction(_of(parent)) + SIDES[side] * Fraction(step) or bits(total) != key:
+            raise Refusal(f"{where}: the point is not its lattice instant {side} 2^-{exponent} d, exactly")
         seen = points.setdefault(key, {"parent": parent, "side": side})
         if seen != {"parent": parent, "side": side}:
             raise Refusal(f"{where}: one point with two lattice instants or sides")
@@ -85,9 +87,10 @@ def stencil_points(values: Path, values_sha256: str) -> dict[str, dict[str, Any]
     return points
 
 
-def form_rows(values: Path, values_sha256: str, hand_off: Path, hand_off_sha256: str) -> list[dict[str, Any]]:
+def form_rows(values: Path, values_sha256: str, hand_off: Path, hand_off_sha256: str,
+              exponent: int = 8) -> list[dict[str, Any]]:
     """The time-argument rows, in the values file's point order sorted by bits' value: the hand-off's parts, held."""
-    points = stencil_points(values, values_sha256)
+    points = stencil_points(values, values_sha256, exponent)
     given: dict[str, dict[str, Any]] = {}
     for number, row in enumerate(_rows(hand_off, hand_off_sha256, "hand-off"), start=1):
         where = f"hand-off row {number}"
@@ -162,10 +165,11 @@ def cmd_form(args: argparse.Namespace) -> int:
         if not text or text != text.strip():
             raise Refusal(f"{what} is empty or padded")
     generator = generator_for(HERE / Path(SCRIPT).name)
-    rows = form_rows(args.values, args.values_sha256, args.tt_parts, args.tt_parts_sha256)
+    rows = form_rows(args.values, args.values_sha256, args.tt_parts, args.tt_parts_sha256,
+                     args.step_exponent)
     header = {"record": "header", "title": "Two-part TT at each rate-stencil point, for the frame of date",
               "generator": {"repo": generator.repo, "script": generator.script, "commit": generator.commit},
-              "rule": RULE, "count": len(rows),
+              "rule": RULE.replace("2^-8", f"2^-{args.step_exponent}"), "count": len(rows),
               "values_file": {"sha256": args.values_sha256},
               "tt_parts": {"sha256": args.tt_parts_sha256, "produced_by": args.tt_parts_produced_by,
                            "conversion": args.tt_parts_conversion},
@@ -189,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         f.add_argument(name, required=True, type=Path)
     for name in ("--values-sha256", "--tt-parts-sha256", "--tt-parts-produced-by", "--tt-parts-conversion"):
         f.add_argument(name, required=True)
+    f.add_argument("--step-exponent", type=int, choices=STEP_EXPONENTS, default=8,
+                   help="n: the step is 2^-n of a day (default %(default)s)")
     h = sub.add_parser("hold")
     for name in ("--frame", "--tt-parts"):
         h.add_argument(name, required=True, type=Path)
