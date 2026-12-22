@@ -1,8 +1,11 @@
-"""Ayanamshas by instant and house cusps by angle, each with its controls, and whole charts beside them: a first run.
+"""Ayanamshas by instant and house cusps by angle, each with its controls, and whole charts beside them.
 
-What is read is a stated cut of two plans of requests, ``pilot/cut.json``, committed before any of it was read. The
-plans themselves are handed over by path and refused unless their digests, and the digests of the lines taken, are the
-ones the cut states.
+Two plans of requests are handed over by path. A run reads them in one of two ways, and one must be named:
+
+* ``--whole``: every line of both plans, each plan refused unless its digest is the one written here. The files take the
+  places of a fixture tree, ``fixtures/grid/conventions/`` and ``fixtures/provenance/conventions/``, below ``--out``;
+* ``--pilot``: a stated cut of the plans, ``pilot/cut.json``, committed before any of it was read, held to the digests
+  that the cut states. The files stand flat, the cut beside them, and each header carries the mark of a pilot.
 
 * **ayanamsha sections**: one file for each sidereal mode, by the terrestrial-time entry point, without nutation;
 * **cusp sections**: one file for each house method, by the sidereal-angle entry point;
@@ -20,12 +23,14 @@ call it was asked for refuses the run.
 
 ⛔ **Recorder, never explainer.** No band, no verdict; a header's ``band`` of 0.0 says that this instrument sets none.
 
-⛔ Refused before a reading: a dirty tree; an output that exists; a binding, library, constant or data file that is not
-the pinned one; a plan or a cut of another digest. While reading: a child that was not fresh or answered twice, a value
-that is not finite, a return of another shape. **Recorded, never refused**: the library raising, with its text.
+⛔ Refused before a reading: a dirty tree; an output that exists, or lies inside a repository; a binding, library,
+constant or data file that is not the pinned one; a plan or a cut of another digest or count. While reading: a child
+that was not fresh or answered twice, a value that is not finite, a return of another shape. **Recorded, never
+refused**: the library raising, with its text.
 
 Usage (a clean tree):
-    python generators/convention_sections.py --plans DIR --ephe-path DIR --out DIR --row-prefixes A,C [--workers N]
+    python generators/convention_sections.py --plans DIR --ephe-path DIR --out DIR --row-prefixes A,C \\
+        (--whole | --pilot) [--kept FILE] [--workers N]
 """
 
 from __future__ import annotations
@@ -64,6 +69,16 @@ SCRIPT = HERE / "convention_sections.py"
 SECOND = HERE / "convention_second_reading.py"
 CUT = HERE.parent / "pilot" / "cut.json"
 SEED = 20261222
+
+#: ``part -> (the plan's path, its SHA-256, its lines)``.
+PLANS: dict[str, tuple[str, str, int]] = {
+    "ayanamsha": ("validation/convention/ayanamsha-plan.v1.jsonl",
+                  "782a0c646c40b660e5ff1d6d66b452ae35ef9eaf3a69535d278d537407393556", 507),
+    "cusps": ("validation/convention/cusp-plan.v1.jsonl",
+              "a7fbc3d69dcd1f322c437e76244edd4bb52704c7e3eaab3d21c682db0a617b72", 19632),
+}
+#: Where a whole run's files stand below ``--out``: the sections, and every other record.
+SECTIONS_AT, RECORDS_AT = "fixtures/grid/conventions", "fixtures/provenance/conventions"
 
 # ======================================================================================
 # What is asked, written as numbers and names
@@ -389,32 +404,72 @@ def sha256(data: bytes | str) -> str:
     return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
 
 
-class Cut:
-    """``pilot/cut.json`` and the plans' lines it names, every digest held."""
+def _plan(plans: Path, part: str, path: str, digest: str) -> bytes:
+    whole = (plans / Path(path).name).read_bytes()
+    if sha256(whole) != digest:
+        raise Refusal(f"the plan of the {part} has the digest {sha256(whole)}, not {digest}")
+    return whole
+
+
+class Taken:
+    """What a run reads: the modes and their instants, the methods and their rows, the charts, and how its files are marked."""
+
+    def __init__(self, ayanamsha: bytes, cusps: bytes, places: Mapping[str, list[int]], modes: list[str],
+                 systems: list[str], charts: list[str]):
+        self.places, self.modes, self.systems, self.charts = dict(places), modes, systems, charts
+        self.instants = [(r["id"], unbits(r["jd_tt_bits"])) for r in map(json.loads, ayanamsha.splitlines())]
+        self.rows = [json.loads(line) for line in cusps.splitlines()]
+        if list(dict.fromkeys(r["system"] for r in self.rows)) != self.systems:
+            raise Refusal(f"the methods of the lines taken are not {self.systems}")
+
+
+class Whole(Taken):
+    """Both plans, every line of them, every digest and count held. Its files carry no mark."""
+
+    mark: dict[str, Any] = {}
+    files: dict[str, bytes] = {}
+
+    def __init__(self, plans: Path):
+        read = {part: _plan(plans, part, path, digest) for part, (path, digest, _count) in PLANS.items()}
+        super().__init__(read["ayanamsha"], read["cusps"],
+                         {part: list(range(1, count + 1)) for part, (_path, _digest, count) in PLANS.items()},
+                         [m for m, _name, _n in MODES], list(SYSTEMS), list(CHARTS))
+        counts = {"ayanamsha": len(self.instants), "cusps": len(self.rows)}
+        if counts != {part: count for part, (_path, _digest, count) in PLANS.items()}:
+            raise Refusal(f"the plans have other counts than are written here: {counts}")
+
+    def asked(self, part: str) -> dict[str, str]:
+        path, digest, _count = PLANS[part]
+        return {"plan": path, "plan_sha256": digest}
+
+    def place(self, name: str, section: bool) -> str:
+        return f"{SECTIONS_AT if section else RECORDS_AT}/{name}"
+
+
+class Cut(Taken):
+    """``pilot/cut.json`` and the plans' lines it names, every digest held. Its files carry the mark of a pilot."""
 
     def __init__(self, text: bytes, plans: Path):
         self.text, self.stated = text, json.loads(text)
         self.files: dict[str, bytes] = {}
-        self.places: dict[str, list[int]] = {}
+        places: dict[str, list[int]] = {}
         for part, name in (("ayanamsha", "ayanamsha-cut.jsonl"), ("cusps", "cusp-cut.jsonl")):
             stated = self.stated[part]
-            whole = (plans / Path(stated["plan"]).name).read_bytes()
-            if sha256(whole) != stated["plan_sha256"]:
-                raise Refusal(f"the plan of the {part} has the digest {sha256(whole)}, not {stated['plan_sha256']}")
-            lines = whole.splitlines(keepends=True)
+            lines = _plan(plans, part, stated["plan"], stated["plan_sha256"]).splitlines(keepends=True)
             taken = b"".join(lines[n - 1] for n in stated["lines"])
             if sha256(taken) != stated["cut_sha256"]:
                 raise Refusal(f"the lines taken for the {part} have another digest than the cut states")
-            self.files[name], self.places[part] = taken, stated["lines"]
-        self.modes: list[str] = self.stated["ayanamsha"]["subjects"]
-        self.systems: list[str] = self.stated["cusps"]["subjects"]
-        self.charts: list[str] = self.stated["charts"]
-        self.instants = [(r["id"], unbits(r["jd_tt_bits"]))
-                         for r in map(json.loads, self.files["ayanamsha-cut.jsonl"].splitlines())]
-        self.rows = [json.loads(line) for line in self.files["cusp-cut.jsonl"].splitlines()]
-        if list(dict.fromkeys(r["system"] for r in self.rows)) != self.systems:
-            raise Refusal("the methods of the lines taken are not the cut's")
-        self.mark = {"cut_sha256": sha256(text)}
+            self.files[name], places[part] = taken, stated["lines"]
+        super().__init__(self.files["ayanamsha-cut.jsonl"], self.files["cusp-cut.jsonl"], places,
+                         self.stated["ayanamsha"]["subjects"], self.stated["cusps"]["subjects"], self.stated["charts"])
+        self.files["cut.json"] = text
+        self.mark = {"pilot": {"cut_sha256": sha256(text)}}
+
+    def asked(self, _part: str) -> dict[str, str]:
+        return {"cut": self.mark["pilot"]["cut_sha256"]}
+
+    def place(self, name: str, _section: bool) -> str:
+        return name
 
 
 def library_state(constant: int | None) -> dict[str, Any]:
@@ -946,9 +1001,9 @@ def line_of(record: Mapping[str, Any]) -> str:
 class Emission:
     """The headers' common part, and the files, each checked before it is written."""
 
-    def __init__(self, out: Path, generator: Mapping[str, str], second: Mapping[str, str], mark: Mapping[str, str],
+    def __init__(self, out: Path, generator: Mapping[str, str], second: Mapping[str, str], taken: Whole | Cut,
                  data_files: Mapping[str, Any], prefixes: tuple[str, str]):
-        self.out, self.generator, self.second, self.mark = out, dict(generator), dict(second), dict(mark)
+        self.out, self.generator, self.second, self.taken = out, dict(generator), dict(second), taken
         self.data_files, self.prefixes = dict(data_files), prefixes
         called = {"binding": "pyswisseph", "version": grid.BINDING_PIN}
         self.oracle = {"implementation": "Swiss Ephemeris", "library_version": grid.LIBRARY_PIN, "called_via": called,
@@ -957,7 +1012,7 @@ class Emission:
 
     def header(self, kind: str, title: str, oracle: Mapping[str, Any], **more: Any) -> dict[str, Any]:
         return {"record": "header", "schema_version": SCHEMA_VERSION, "fixture_kind": kind, "reference": "R3",
-                "generator": self.generator, "generated": today(), "pilot": self.mark, "title": title,
+                "generator": self.generator, "generated": today(), **self.taken.mark, "title": title,
                 "oracle": {**self.oracle, **oracle, "licence": self.licence}, **more}
 
     def record(self, title: str, attests: str, **more: Any) -> dict[str, Any]:
@@ -986,25 +1041,27 @@ class Emission:
         title = (f"The ayanamsha of the mode {subject}, by instant, without nutation" if mode else
                  f"House cusps of the method {subject}, by sidereal angle")
         return self.header("numeric_pin", title, {"data_files": none, "ephemeris_basis": basis},
-                           request={"cut": self.mark["cut_sha256"], "subject": subject, "rows": count},
+                           request={**self.taken.asked("ayanamsha" if mode else "cusps"), "subject": subject, "rows": count},
                            classification={name: {"class": "tolerance", "band": 0.0, "unit": "degree"}},
                            budget_row=f"{self.prefixes[0 if mode else 1]}-{subject.upper()}")
 
     def write(self, name: str, header: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> None:
-        validate_filename(self.out / name)
+        path = self.out / self.taken.place(name, header["fixture_kind"] == "numeric_pin")
+        validate_filename(path)
         if not rows:
             raise Refusal(f"{name} would have no rows")
         records = [header, *({"record": "row", **r} for r in rows)]
         for record in records:
             check(record, name)
-        (self.out / name).write_text("".join(map(line_of, records)), encoding="utf-8", newline="\n")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(map(line_of, records)), encoding="utf-8", newline="\n")
 
     def one(self, name: str, what: Mapping[str, Any]) -> None:
         check(what, name)
         (self.out / name).write_text(line_of(what), encoding="utf-8", newline="\n")
 
 
-def emit(session: Session, cut: Cut, emission: Emission) -> dict[str, dict[str, float]]:
+def emit(session: Session, taken: Whole | Cut, emission: Emission) -> dict[str, dict[str, float]]:
     """Every reading, and every file. Returns what each part took: seconds, processes, calls."""
     took: dict[str, dict[str, float]] = {}
 
@@ -1017,12 +1074,12 @@ def emit(session: Session, cut: Cut, emission: Emission) -> dict[str, dict[str, 
         return out
 
     survey_rows = timed("survey", lambda: survey(session))
-    modes = Ayanamshas(session, cut.modes, cut.instants)
+    modes = Ayanamshas(session, taken.modes, taken.instants)
     mode_rows, mode_processes = timed("ayanamshas", modes.run)
-    cusps = Cusps(session, cut.systems, cut.rows, cut.places["cusps"])
+    cusps = Cusps(session, taken.systems, taken.rows, taken.places["cusps"])
     cusp_rows, cusp_processes, digests = timed("cusps", cusps.run)
     small = [m for m, _name, _n in MODES if m in FAULT_MODES]
-    anchors = [(g, x) for g, x in cut.instants if g in ANCHORS]
+    anchors = [(g, x) for g, x in taken.instants if g in ANCHORS]
     names = dict(modes.names)
 
     def planted() -> dict[str, Any]:
@@ -1034,12 +1091,11 @@ def emit(session: Session, cut: Cut, emission: Emission) -> dict[str, dict[str, 
                 names.update({m: n for m, n in run.names.items() if m not in names})
         return out
     faults = timed("faults", planted)
-    chart_rows, chart_processes = timed("charts", Charts(session, cut.charts).run)
+    chart_rows, chart_processes = timed("charts", Charts(session, taken.charts).run)
 
     def files() -> None:
-        for name, data in cut.files.items():
+        for name, data in taken.files.items():
             (emission.out / name).write_bytes(data)
-        (emission.out / "cut.json").write_bytes(cut.text)
         for mode, rows in mode_rows.items():
             emission.write(f"ayanamsha-{mode}.jsonl", emission.section("ayanamsha_convention", mode, len(rows)), rows)
         for system, rows in cusp_rows.items():
@@ -1077,6 +1133,8 @@ def emit(session: Session, cut: Cut, emission: Emission) -> dict[str, dict[str, 
             "isolation": "each reading is the one reading call of a fresh child interpreter",
             "label_bits": {"sidereal_nonut": SIDEREAL + NO_NUTATION, "sidereal": SIDEREAL, "equatorial": EQUATORIAL}}
         emission.write("survey.jsonl", head, survey_rows)
+        if not taken.mark:
+            return
         emission.one("run.json", {"record_form": "convention_run@1", "standing": "pilot", "modes": {
             m: {"constant": n, "library_name": names[m]} for m, _name, n in MODES if m in names}})
     timed("files", files)
@@ -1093,6 +1151,9 @@ def require_constants() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--whole", action="store_true", help="every line of both plans, every chart")
+    which.add_argument("--pilot", action="store_true", help="the lines and charts that pilot/cut.json names")
     parser.add_argument("--plans", required=True, type=Path, help="the directory that holds the two full plans")
     parser.add_argument("--ephe-path", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path, help="a new directory, outside this repository")
@@ -1107,13 +1168,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = args.out.resolve()
         if out.exists() or (args.kept and args.kept.exists()):
             raise Refusal("the output exists; each emission goes to a new one")
-        if HERE.parent in out.parents:
-            raise Refusal("the output is inside this repository")
+        if any((above / ".git").exists() for above in out.parents):
+            raise Refusal("the output is inside a repository")
         prefixes = tuple(args.row_prefixes.split(","))
         if len(prefixes) != 2 or not all(prefixes):
             raise Refusal("--row-prefixes takes two words")
-        cut = Cut(CUT.read_bytes(), args.plans)
-        if (HERE.parent / cut.stated["path"]).resolve() != CUT:
+        taken = Whole(args.plans) if args.whole else Cut(CUT.read_bytes(), args.plans)
+        if args.pilot and (HERE.parent / taken.stated["path"]).resolve() != CUT:
             raise Refusal("the cut names another place than its own")
         grid.require_binding()
         require_constants()
@@ -1125,8 +1186,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             empty.mkdir()
             work.mkdir()
             session = Session({"empty": str(empty), "pinned": str(ephe)}, str(work), args.workers)
-            emission = Emission(out, generator.as_json(), second.as_json(), cut.mark, data_files, prefixes)
-            took = emit(session, cut, emission)
+            emission = Emission(out, generator.as_json(), second.as_json(), taken, data_files, prefixes)
+            took = emit(session, taken, emission)
             grid.require_empty(empty, "empty directory")
             grid.require_empty(work, "work directory")
         grid.require_data_directory(ephe)
@@ -1136,8 +1197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (Refusal, OSError, FixtureContractError, RuntimeError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    for path in sorted(out.iterdir()):
-        print(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.stat().st_size:>9}  {path.name}")
+    for path in sorted(p for p in out.rglob("*") if p.is_file()):
+        print(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.stat().st_size:>9}  {path.relative_to(out).as_posix()}")
     return 0
 
 

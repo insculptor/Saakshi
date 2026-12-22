@@ -25,6 +25,7 @@ HAS_BINDING = importlib.util.find_spec("swisseph") is not None
 EPHE = ROOT / "cache" / "ephe"
 needs_library = pytest.mark.skipif(not HAS_BINDING or not EPHE.is_dir(), reason="the binding or its data files are absent")
 CUT = json.loads(cs.CUT.read_text(encoding="utf-8"))
+INSTANTS = [("g0", 2396753.5), ("g253", 2444820.5), ("g506", 2506351.5)]
 
 
 # --- the tables -------------------------------------------------------------------------
@@ -149,6 +150,94 @@ def test_the_cut_is_held_to_its_digests(tmp_path):
         cs.Cut(cs.CUT.read_bytes(), tmp_path)
 
 
+# --- a whole run and a pilot ------------------------------------------------------------
+
+
+@pytest.fixture
+def small_plans(tmp_path, monkeypatch):
+    """Two plans of a few lines in place of the whole ones, their digests and counts written as the program's own."""
+    where = tmp_path / "plans"
+    where.mkdir()
+    lines = {"ayanamsha": [{"id": g, "jd_tt_bits": cs.bits(x)} for g, x in INSTANTS],
+             "cusps": [{"system": s, "args": [cs.bits(1.0), cs.bits(2.0), cs.bits(23.0), cs.bits(0.0) if s == cs.SUNSHINE else None]}
+                       for s in cs.SYSTEMS]}
+    for part, rows in lines.items():
+        path, _digest, _count = cs.PLANS[part]
+        data = "".join(map(cs.line_of, rows)).encode()
+        (where / Path(path).name).write_bytes(data)
+        monkeypatch.setitem(cs.PLANS, part, (path, cs.sha256(data), len(rows)))
+    return where
+
+
+def test_the_plans_written_here_are_the_ones_the_cut_names():
+    for part in ("ayanamsha", "cusps"):
+        assert cs.PLANS[part][:2] == (CUT[part]["plan"], CUT[part]["plan_sha256"])
+    assert (cs.PLANS["ayanamsha"][2], cs.PLANS["cusps"][2]) == (507, 19632)
+
+
+def test_a_whole_run_takes_every_line_mode_method_and_chart(small_plans):
+    taken = cs.Whole(small_plans)
+    assert (taken.modes, taken.systems, taken.charts) == (list(cs.CONSTANT), list(cs.SYSTEMS), list(cs.CHARTS))
+    assert taken.instants == INSTANTS and len(taken.rows) == 21 and taken.places["cusps"] == list(range(1, 22))
+    assert taken.mark == {} and taken.files == {}
+
+
+@pytest.mark.parametrize("part", ["ayanamsha", "cusps"])
+def test_a_plan_of_another_digest_or_count_refuses(small_plans, monkeypatch, part):
+    path, digest, count = cs.PLANS[part]
+    with monkeypatch.context() as m:
+        m.setitem(cs.PLANS, part, (path, digest, count + 1))
+        with pytest.raises(cs.Refusal, match="other counts"):
+            cs.Whole(small_plans)
+    with (small_plans / Path(path).name).open("a", encoding="utf-8") as plan:
+        plan.write("\n")
+    with pytest.raises(cs.Refusal, match=f"the plan of the {part}"):
+        cs.Whole(small_plans)
+
+
+def test_the_files_of_a_whole_run_stand_in_their_places_without_a_mark(small_plans, tmp_path):
+    taken = cs.Whole(small_plans)
+    emission = cs.Emission(tmp_path / "out", {"repo": "r", "script": "a", "commit": "1"},
+                           {"repo": "r", "script": "b", "commit": "1"}, taken, {"files": []}, ("A", "C"))
+    emission.write("cusp-equal.jsonl", emission.section("cusp_by_angle", "equal", 1), [{"section": "cusps"}])
+    emission.write("survey.jsonl", emission.record("t", "a"), [{"finding": "x"}])
+    section, survey = (json.loads((tmp_path / "out" / at).read_text(encoding="utf-8").splitlines()[0]) for at in (
+        "fixtures/grid/conventions/cusp-equal.jsonl", "fixtures/provenance/conventions/survey.jsonl"))
+    assert "pilot" not in section and "pilot" not in survey
+    path, digest, _count = cs.PLANS["cusps"]
+    assert section["request"] == {"plan": path, "plan_sha256": digest, "subject": "equal", "rows": 1}
+    assert section["budget_row"] == "C-EQUAL"
+
+
+def _refusal(capsys, monkeypatch, *arguments):
+    """What ``main`` says when it refuses, in a tree taken as clean. ⛔ A child that starts fails the test."""
+    monkeypatch.setattr(cs, "generator_for", lambda _script: None)
+    monkeypatch.setattr(cs, "Session", lambda *_a: pytest.fail("a session was begun"))
+    assert cs.main([*arguments, "--ephe-path", "none", "--row-prefixes", "A,C"]) == 2
+    return capsys.readouterr().err
+
+
+def test_what_refuses_before_a_reading(small_plans, tmp_path, capsys, monkeypatch):
+    plans, new = ("--whole", "--plans", str(small_plans)), str(tmp_path / "new")
+    assert "the output exists" in _refusal(capsys, monkeypatch, *plans, "--out", str(tmp_path))
+    assert "inside a repository" in _refusal(capsys, monkeypatch, *plans, "--out", str(ROOT / "out" / "never"))
+    (small_plans / "cusp-plan.v1.jsonl").write_text("{}\n", encoding="utf-8")
+    assert "the plan of the cusps" in _refusal(capsys, monkeypatch, *plans, "--out", new)
+    assert not Path(new).exists()
+    with pytest.raises(SystemExit):
+        cs.main(["--plans", str(small_plans), "--ephe-path", "none", "--row-prefixes", "A,C", "--out", new])
+
+
+def test_a_dirty_tree_refuses(small_plans, tmp_path, capsys, monkeypatch):
+    def dirty(_script):
+        raise RuntimeError("the working tree is dirty")
+    monkeypatch.setattr(cs, "generator_for", dirty)
+    monkeypatch.setattr(cs, "Session", lambda *_a: pytest.fail("a session was begun"))
+    assert cs.main(["--whole", "--plans", str(small_plans), "--ephe-path", "none", "--row-prefixes", "A,C",
+                    "--out", str(tmp_path / "new")]) == 2
+    assert "dirty" in capsys.readouterr().err and not (tmp_path / "new").exists()
+
+
 # --- with the library -------------------------------------------------------------------
 
 
@@ -158,9 +247,6 @@ def session(tmp_path):
         (tmp_path / name).mkdir()
     yield cs.Session({"empty": str(tmp_path / "empty"), "pinned": str(EPHE)}, str(tmp_path / "work"), 8)
     assert not list((tmp_path / "empty").iterdir()) and not list((tmp_path / "work").iterdir())
-
-
-INSTANTS = [("g0", 2396753.5), ("g253", 2444820.5), ("g506", 2506351.5)]
 
 
 @needs_library
