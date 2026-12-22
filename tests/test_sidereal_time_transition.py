@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import sys
@@ -136,7 +137,7 @@ class FakeChild:
     """Answers by its arguments: a sidereal time that turns, less a step from ``STEP_AT`` on in the first version."""
 
     def __init__(self, **over):
-        self.over, self.count = over, 0
+        self.over, self.numbers = over, itertools.count()  # one `next` is one step, whatever the thread
 
     def hours(self, version: str, jd: float) -> float:
         step = 0.127 / 3600.0 if version == gen.FIRST and jd >= STEP_AT else 0.0
@@ -144,8 +145,7 @@ class FakeChild:
         return math.fmod(jd * 24.0, 24.0) - step + early
 
     def __call__(self, spec, work_dir):
-        self.count += 1
-        word, returned = 0, []
+        number, word, returned = next(self.numbers), 0, []
         for c in spec["calls"]:
             args = [gen.value_of(a["bits"]) if "bits" in a else a.get("integer", a.get("text")) for a in c["args"]]
             name = c["function"]
@@ -163,7 +163,7 @@ class FakeChild:
             else:
                 returned.append({"nothing": True})
         calls = spec["calls"] if not self.over.get("extra") else [*spec["calls"], {"function": "close", "args": []}]
-        return {"nonce": str(self.count) if not self.over.get("one_nonce") else "n", "fresh_interpreter": True,
+        return {"nonce": str(number) if not self.over.get("one_nonce") else "n", "fresh_interpreter": True,
                 "calls": calls, "returned": returned, "version": self.over.get("version", spec["version"])}
 
 
