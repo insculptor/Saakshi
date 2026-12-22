@@ -520,13 +520,16 @@ def canonical(query: dict[str, str], table_header: re.Pattern[str] = TABLE_HEADE
 
 
 def hold(response: Response, request: dict, *, center: str, version: str | None,
-         solutions: tuple[str, str] | None = None, centers: dict[str, dict[str, str]] | None = None) -> str:
+         solutions: tuple[str, str] | None = None, centers: dict[str, dict[str, str]] | None = None,
+         echoed: Callable[[tuple[str, ...], float], bool] | None = None) -> str:
     """⛔ Every check a response is held to. Returns the interface version it named.
 
     ``solutions`` is the (target, centre) pair of solutions the response must name, for a caller whose targets
     are answered from solutions of their own; ⭐ without it, the pair is this table's: DE441 for the target and
     the centre's recorded solution. ``centers`` is the table the centre's echo is held to, for a caller whose
-    centres are not this generator's; ⭐ without it, this generator's own.
+    centres are not this generator's; ⭐ without it, this generator's own. ``echoed`` says whether a line's fields
+    answer for the instant asked, for a caller whose instants are finer than the printed Julian date; ⭐ without it,
+    the printed Julian date must be the instant, bit for bit.
     """
     where = request["request_id"]
     state, correction, command = response.service_state, request["correction"], request["target"]["command"]
@@ -567,7 +570,7 @@ def hold(response: Response, request: dict, *, center: str, version: str | None,
     if len(response.data_rows) != len(request["instants"]):
         raise Refusal(f"⛔ STOP: {where}: {len(response.data_rows)} lines for {len(request['instants'])} instants")
     for fields, instant in zip(response.data_rows, request["instants"]):
-        if float(fields[0]) != instant.jd_tdb:
+        if not (float(fields[0]) == instant.jd_tdb if echoed is None else echoed(fields, instant.jd_tdb)):
             raise Refusal(f"⛔ STOP: {where}: answered for JD {fields[0]} where {instant.jd_tdb!r} was asked")
     return named
 

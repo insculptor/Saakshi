@@ -190,3 +190,33 @@ def test_form_refuses_padded_words(tmp_path: Path, option: str) -> None:
             "--out", str(tmp_path / "out"), *[x for k, w in words.items() for x in (k, w)]]
     with pytest.raises(st.Refusal, match="empty or padded"):
         st.main(argv)
+
+
+def test_the_step_is_an_argument_and_the_other_steps_points_are_refused(tmp_path: Path) -> None:
+    def move(rows, parts=False):
+        for row in rows:
+            tk = LATTICE[0] if row.get("parent_jd_tdb_bits", row.get("lattice_jd_tdb_bits")) == bits(LATTICE[0]) else LATTICE[1]
+            side = row.get("side", row.get("stencil"))
+            point = tk + (1 if side == "plus" else -1) * 2.0 ** -13
+            row.update(jd_tdb=point, jd_tdb_bits=bits(point))
+            if "tt_parts" in row:
+                row.update(tt_parts=[point, row["tt_parts"][1]], tt_parts_bits=[bits(point), row["tt_parts_bits"][1]],
+                           tdb_round_trip_one_double_bits=bits(point))
+
+    v, vs = _values(tmp_path, move)
+    h, hs = _hand_off(tmp_path, move)
+    out = tmp_path / "out"
+    words = ["--tt-parts-produced-by", "a producer", "--tt-parts-conversion", "a-conversion"]
+    original, st.generator_for = st.generator_for, lambda path: type("G", (), {"repo": "r", "script": "s", "commit": "0" * 40})
+    try:
+        assert st.main(["form", "--values", str(v), "--values-sha256", vs, "--tt-parts", str(h), "--tt-parts-sha256", hs,
+                        *words, "--step-exponent", "13", "--out", str(out)]) == 0
+    finally:
+        st.generator_for = original
+    header, *rows = [json.loads(x) for x in (out / st.TIME_ARGUMENT_PATH).read_text().splitlines()]
+    assert "2^-13 d" in header["rule"] and "2^-8" not in header["rule"] and len(rows) == 4
+    with pytest.raises(st.Refusal, match="2\\^-8 d, exactly"):
+        st.form_rows(v, vs, h, hs)
+    old, olds = _values(tmp_path)
+    with pytest.raises(st.Refusal, match="2\\^-13 d, exactly"):
+        st.form_rows(old, olds, h, hs, 13)

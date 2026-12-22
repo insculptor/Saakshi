@@ -98,6 +98,14 @@ def test_a_half_second_instant_is_refused_unless_half_a_second_is_the_step_named
     assert {p.jd for p in gen.grid_points([jd], jd - 1, jd + 1, step=0.5)} == {jd}
 
 
+def test_the_instants_around_a_finer_step_need_a_64th_of_a_second():
+    step = gen.ET_STEPS["0.015625"]
+    for jd, seconds in ((2451545.0625 + 2.0 ** -13, 5410.546875), (2451545.0625 - 2.0 ** -13, 5389.453125)):
+        with pytest.raises(gen.Refusal, match="0.5-second steps"):
+            gen.et_seconds(jd, step=0.5)
+        assert gen.et_seconds(jd, step=step) == seconds
+
+
 def test_only_a_named_step_changes_the_header():
     grid = {"values_sha256": "0" * 64, "instants": 1, "rule": "r"}
     assert gen.stepped(grid, 1.0) == (grid, gen.ROW_SCHEMA)

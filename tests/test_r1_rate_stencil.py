@@ -379,3 +379,134 @@ def test_the_given_reading_instant_is_refused_unless_exact_and_a_256th():
     with pytest.raises(s.Refusal, match="256th"):
         s.stencil_instant(2461096.0 + 2.0 ** -10, "minus", what="a test instant")
     assert s.stencil_instant(K0 / 16, "minus", what="t") == K0 / 16 - H
+
+
+# ---- the step as an argument: a finer step, whose instants the service prints rounded -------------------------------
+
+FINE = 2.0 ** -13
+
+
+def test_the_finer_steps_points_are_the_lattice_instant_plus_or_minus_it_exactly(tmp_path):
+    path, digest = _lattice_file(tmp_path, range(K0, K0 + 34))
+    found = s.lattice(path, digest)
+    points = s.stencil(found, reading="lattice-as-tt:floor", exponent=13)
+    assert len(points) == 68
+    for p in points:
+        sign = 1 if p.side == "plus" else -1
+        assert Fraction(p.jd_tdb) == Fraction(p.parent_jd) + sign * Fraction(1, 2 ** 13)
+        assert p.delta_t == 2.0 ** -12
+    with pytest.raises(s.Refusal, match="8192th"):
+        s.stencil_instant(K0 / 16 + 2.0 ** -14, "plus", what="t", exponent=13)
+
+
+def test_the_list_sent_is_the_grids_at_the_coarser_step_and_every_digit_at_the_finer(tmp_path):
+    path, digest = _lattice_file(tmp_path, range(K0, K0 + 204))
+    found = s.lattice(path, digest)
+    for request in s.plan(s.stencil(found, reading="lattice-as-tt:floor")):
+        assert request["query"]["TLIST"] == grid.tlist([e.jd_tdb for e in request["instants"]])
+    requests = s.plan(s.stencil(found, reading="lattice-as-tt:floor", exponent=13), exponent=13)
+    assert [len(r["instants"]) for r in requests] == [50] * 8 + [8]
+    for request in requests:
+        sent = request["query"]["TLIST"].strip("'").split(",")
+        assert [Fraction(x) for x in sent] == [Fraction(e.jd_tdb) for e in request["instants"]]
+
+
+def test_what_the_service_would_print_for_a_finer_instant():
+    plus, minus = K0 / 16 + FINE, K0 / 16 - FINE  # 16:30:00 plus or minus 10.546875 s
+    assert (s.printed_jd(plus), s.printed_date(plus)) == ("2461096.187622070", "A.D. 2026-Feb-24 16:30:10.5469")
+    assert (s.printed_jd(minus), s.printed_date(minus)) == ("2461096.187377930", "A.D. 2026-Feb-24 16:29:49.4531")
+    assert float(s.printed_jd(plus)) != plus  # ⭐ why the coarser step's rule cannot be kept
+    assert s.echoed_rounded(("2461096.187622070", " A.D. 2026-Feb-24 16:30:10.5469"), plus)
+    # ⛔ the date of an instant cut to nine decimals, and the next printed value either way
+    assert not s.echoed_rounded(("2461096.187622070", "A.D. 2026-Feb-24 16:30:10.5468"), plus)
+    assert not s.echoed_rounded(("2461096.187622071", "A.D. 2026-Feb-24 16:30:10.5469"), plus)
+    with pytest.raises(s.Refusal, match="halfway"):
+        s._rounded(Fraction(1, 2), 0)
+
+
+class _Dated(helpers.FakeService):
+    """The synthetic service with each line's calendar date the asked instant's own, less ``late`` seconds."""
+
+    late = Fraction(0)
+
+    def __call__(self, url, *, cache, canonical):
+        import datetime
+        import re
+        import urllib.parse
+
+        asked = urllib.parse.parse_qs(url.split("?", 1)[1])["TLIST"][0].strip("'").split(",")
+        dates = []
+        for text in asked:
+            units = round((Fraction(text) - Fraction("2440587.5")) * 864000000 - self.late * 10000)
+            when = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=units // 10000)
+            dates.append(f"A.D. {when:%Y-%b-%d %H:%M:%S}.{units % 10000:04d}")
+        inner = helpers.respond
+
+        def dated(query, **plant):
+            it = iter(dates)
+            return re.sub(rb"A\.D\. 2000-Jan-01 00:00:00\.0000", lambda m: next(it).encode(), inner(query, **plant))
+
+        helpers.respond = dated
+        try:
+            return super().__call__(url, cache=cache, canonical=canonical)
+        finally:
+            helpers.respond = inner
+
+
+def _fine_given(tmp_path, n):
+    rows = _given_rows(range(K0, K0 + n))
+    for r in rows:
+        jd, f = _of(r["jd_tdb_bits"]), _of(r["tt_parts_bits"][1])
+        for side, sign in (("plus", 1), ("minus", -1)):
+            r[side] = {"tt_parts_bits": [bits(jd), bits(f + sign * FINE)], "tdb_one_double_bits": bits(jd + sign * FINE)}
+    return _given_file(tmp_path, rows, name="fine.jsonl")
+
+
+def test_the_finer_emission_names_its_step_and_is_the_same_from_the_cache(monkeypatch, tmp_path):
+    service = _Dated()
+    monkeypatch.setattr(s, "retrieve", service)
+    monkeypatch.setattr(s, "generator_for", lambda script: IDENTITY)
+    monkeypatch.setattr(s.time, "sleep", lambda x: None)
+    lat, ld = _lattice_file(tmp_path, range(K0, K0 + 30))
+    tt, td = _fine_given(tmp_path, 30)
+    live = _emit_given(tmp_path, lat, ld, tt, td, "live", "--step-exponent", "13")
+    again = _emit_given(tmp_path, lat, ld, tt, td, "again", "--step-exponent", "13", "--from-cache")
+    assert len(service.calls) == 2  # 60 instants, 50 to a request
+    assert (live / s.VALUES_PATH).read_bytes() == (again / s.VALUES_PATH).read_bytes()
+    header, *rows = [json.loads(x) for x in (live / s.VALUES_PATH).read_text().splitlines()]
+    assert header["request"]["stencil"]["step_days"] == FINE and header["request"]["instants"]["chunk_size"] == 50
+    assert "2^-8" not in json.dumps(header) and "2^-13" in header["request"]["stencil"]["rule"]
+    assert s.FINER_ECHO in header["notes"]
+    assert {r["delta_t"] for r in rows} == {2.0 ** -12} and len(rows) == 60
+
+
+def test_the_coarser_steps_header_says_nothing_of_the_finer_rule(stand_ins, tmp_path):
+    path, digest = _lattice_file(tmp_path, range(K0, K0 + 3))
+    header = json.loads((_emit(tmp_path, path, digest, "o") / s.VALUES_PATH).read_text().splitlines()[0])
+    assert header["request"]["stencil"] == {"rule": s.STENCIL_RULE, "step_days": H, "step_days_bits": bits(H)}
+    assert s.FINER_ECHO not in header["notes"] and header["request"]["instants"]["chunk_size"] == 75
+
+
+@pytest.mark.parametrize("plant", ["cut to nine decimals", "one printed unit of the Julian date"])
+def test_a_finer_answer_for_another_instant_stops_the_run(monkeypatch, tmp_path, plant):
+    service = _Dated(**({"shift_jd": 1e-9} if plant.startswith("one") else {}))
+    if plant.startswith("cut"):
+        service.late = Fraction(3125, 10 ** 13) * 86400  # what the cut takes from the plus side's instant
+    monkeypatch.setattr(s, "retrieve", service)
+    monkeypatch.setattr(s, "generator_for", lambda script: IDENTITY)
+    monkeypatch.setattr(s.time, "sleep", lambda x: None)
+    lat, ld = _lattice_file(tmp_path, range(K0, K0 + 3))
+    tt, td = _fine_given(tmp_path, 3)
+    with pytest.raises(s.Refusal, match="STOP"):
+        _emit_given(tmp_path, lat, ld, tt, td, "o", "--step-exponent", "13")
+    assert not (tmp_path / "o" / s.VALUES_PATH).exists()
+
+
+def test_a_step_not_listed_or_not_the_files_is_refused(stand_ins, tmp_path):
+    lat, ld = _lattice_file(tmp_path, range(K0, K0 + 3))
+    tt, td = _given_file(tmp_path, _given_rows(range(K0, K0 + 3)))
+    with pytest.raises(SystemExit):
+        _emit_given(tmp_path, lat, ld, tt, td, "o", "--step-exponent", "12")
+    with pytest.raises(s.Refusal, match="formed here are not the file's"):
+        _emit_given(tmp_path, lat, ld, tt, td, "p", "--step-exponent", "13")
+    assert not stand_ins.calls

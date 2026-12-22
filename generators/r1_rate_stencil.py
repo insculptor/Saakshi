@@ -17,6 +17,10 @@ as printed, with its bit pattern.
   point's two TT parts must give as one double, bit for bit. ⛔ Refused unless exact and an exact 256th of a day (what
   the service's 9-decimal echo holds bit for bit). ⛔ No conversion between time scales is made here; the reading
   named relates the parts to the instant.
+* ⭐ **The step is an argument** (``--step-exponent n``: 2^-n of a day, 8 unless named; what is said of 2^-8 and of a
+  256th above holds of 2^-n and of a 2^n-th). ⭐ At a step finer than 2^-8 the service's 9 decimals cannot hold the
+  instant: each line is then held to the exact instant **rounded to 9 decimals**, and its calendar date to the exact
+  instant rounded to the 0.0001 s it prints. ⚠ That is what was printed, not proof of what was computed with.
 * ⭐ **Everything else is the geocentric grid's, by import**: the request (frame, system, scale, units, table), the
   response's split, every statement each answer is held to (DE441 for the body and the centre; every instant echoed),
   the live and cache-read paths.
@@ -25,7 +29,7 @@ as printed, with its bit pattern.
 
 Usage:
     python generators/r1_rate_stencil.py --lattice FILE --lattice-sha256 HEX --reading TOKEN --out DIR
-        --budget-row ROW [--cache DIR] [--from-cache] [--plan-only]
+        --budget-row ROW [--step-exponent N] [--cache DIR] [--from-cache] [--plan-only]
         [--tt-parts FILE --tt-parts-sha256 HEX --tt-parts-produced-by TEXT --tt-parts-conversion TOKEN]
     (the four --tt-parts options are required with the reading given-tt, and refused with any other)
 """
@@ -34,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import hashlib
 import json
 import math
@@ -41,6 +46,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable
@@ -68,16 +74,22 @@ TARGET = {"command": "199", "label": "Mercury", "point": "body_centre"}
 CORRECTION = "LT+S"
 Refusal = grid.Refusal
 
-#: The step, in days, added to and taken from each lattice instant's fraction.
-STEP_DAYS = 2.0 ** -8
+#: The steps this generator takes, each 2^-n of a day by its exponent n, with the instants asked in one request.
+#: ⚠ A finer step's instants are longer in decimals (13 at 2^-13), so fewer go in one request and the list sent is
+#: no longer than one already answered whole.
+STEP_EXPONENTS: dict[int, int] = {8: grid.CHUNK_SIZE, 13: 50}
+#: ⭐ The step unless another is named, and the finest whose instants the service's echo holds bit for bit: 8 decimals
+#: of a day are exact at 2^-8.
+ECHO_EXPONENT = 8
 LATTICE_PER_DAY = 16
-#: ⭐ The finest instant the service's echo holds bit for bit here: 8 decimals of a day are exact at 2^-8.
-ECHO_PER_DAY = 256
 
 STENCIL_RULE = ("around each lattice instant, written as two TT parts (day, fraction) by the reading named: "
                 "(day, fraction + 2^-8) and (day, fraction - 2^-8), each one IEEE-754 addition to the fraction, "
                 "⛔ never normalised; the instant asked, a TDB Julian date, is as the reading states")
 GIVEN = "given-tt"
+FINER_ECHO = ("⭐ The service prints a Julian date to 9 decimals and a calendar date to 0.0001 s; these instants are finer, "
+              "and were sent as their exact decimals. Each line was held to its exact instant rounded to both. ⚠ That is "
+              "what was printed, not proof of what was computed with.")
 
 
 def _floor(jd: float) -> tuple[float, float]:
@@ -164,14 +176,23 @@ def lattice(path: Path, expected_sha256: str) -> list[LatticePoint]:
     return out
 
 
-def exact_sum(day: float, fraction: float, *, what: str) -> float:
-    """⛔ The instant asked: the two parts' sum, refused unless exact and an exact 256th of a day."""
+def in_step(words: str, exponent: int) -> str:
+    """This generator's words with the step named: written for 2^-8, and unchanged there."""
+    return words.replace("2^-8", f"2^-{exponent}")
+
+
+def _held(total: float, exponent: int, *, what: str) -> float:
+    if (Fraction(total) * 2 ** exponent).denominator != 1:
+        raise Refusal(f"{what}: JD {total!r} is not an exact {2 ** exponent}th of a day")
+    return total
+
+
+def exact_sum(day: float, fraction: float, *, what: str, exponent: int = ECHO_EXPONENT) -> float:
+    """⛔ The instant asked: the two parts' sum, refused unless exact and an exact 2^exponent-th of a day."""
     total = day + fraction
     if not math.isfinite(total) or Fraction(total) != Fraction(day) + Fraction(fraction):
         raise Refusal(f"{what}: the parts ({day!r}, {fraction!r}) do not sum exactly")
-    if (Fraction(total) * ECHO_PER_DAY).denominator != 1:
-        raise Refusal(f"{what}: JD {total!r} is not an exact 256th of a day")
-    return total
+    return _held(total, exponent, what=what)
 
 
 def _pattern_list(value, n: int, *, where: str) -> list[str]:
@@ -225,26 +246,27 @@ def given_parts(path: Path, expected_sha256: str, found: list[LatticePoint]) -> 
     return out
 
 
-def stencil_instant(jd: float, side: str, *, what: str) -> float:
+def stencil_instant(jd: float, side: str, *, what: str, exponent: int = ECHO_EXPONENT) -> float:
     """⛔ The given reading's instant asked: the lattice instant plus or minus the step, one addition, refused unless
-    exact and an exact 256th of a day."""
-    total = jd + STEP_DAYS if side == "plus" else jd - STEP_DAYS
-    want = Fraction(jd) + (Fraction(STEP_DAYS) if side == "plus" else -Fraction(STEP_DAYS))
+    exact and an exact 2^exponent-th of a day."""
+    step = 2.0 ** -exponent
+    total = jd + step if side == "plus" else jd - step
+    want = Fraction(jd) + (Fraction(step) if side == "plus" else -Fraction(step))
     if not math.isfinite(total) or Fraction(total) != want:
         raise Refusal(f"{what}: the lattice instant {side} the step is not exact")
-    if (Fraction(total) * ECHO_PER_DAY).denominator != 1:
-        raise Refusal(f"{what}: JD {total!r} is not an exact 256th of a day")
-    return total
+    return _held(total, exponent, what=what)
 
 
-def pair(fraction: float) -> tuple[float, float, float]:
-    """The two stencil fractions and their represented difference, ``plus - minus``: ⛔ never ``2 * STEP_DAYS``,
+def pair(fraction: float, *, exponent: int = ECHO_EXPONENT) -> tuple[float, float, float]:
+    """The two stencil fractions and their represented difference, ``plus - minus``: ⛔ never twice the step,
     which a fraction that is not a multiple of the step would make a different number."""
-    plus, minus = fraction + STEP_DAYS, fraction - STEP_DAYS
+    step = 2.0 ** -exponent
+    plus, minus = fraction + step, fraction - step
     return plus, minus, plus - minus
 
 
-def stencil(found: list[LatticePoint], *, reading: str, given: dict[str, dict] | None = None) -> list[Point]:
+def stencil(found: list[LatticePoint], *, reading: str, given: dict[str, dict] | None = None,
+            exponent: int = ECHO_EXPONENT) -> list[Point]:
     """Two stencil points per lattice instant, in time order."""
     if reading not in READINGS:
         raise Refusal(f"the reading {reading!r} is not one this generator makes: {sorted(READINGS)}")
@@ -256,18 +278,18 @@ def stencil(found: list[LatticePoint], *, reading: str, given: dict[str, dict] |
         what = f"lattice instant {parent.jd!r}"
         if given is None:
             day, fraction = split(parent.jd)
-            exact_sum(day, fraction, what=what)  # ⛔ the split must name the same instant
+            exact_sum(day, fraction, what=what, exponent=exponent)  # ⛔ the split must name the same instant
         else:
             day, fraction = (_of(x) for x in given[bits(parent.jd)]["tt_parts_bits"])
-        plus, minus, delta = pair(fraction)
+        plus, minus, delta = pair(fraction, exponent=exponent)
         for side, part in (("minus", minus), ("plus", plus)):
             if given is None:
-                jd = exact_sum(day, part, what=f"the {side} point beside {parent.jd!r}")
+                jd = exact_sum(day, part, what=f"the {side} point beside {parent.jd!r}", exponent=exponent)
             else:
                 stated = given[bits(parent.jd)][side]
                 if [bits(day), bits(part)] != stated["tt_parts_bits"]:
                     raise Refusal(f"{what}: the {side} point's TT parts formed here are not the file's")
-                jd = stencil_instant(parent.jd, side, what=what)
+                jd = stencil_instant(parent.jd, side, what=what, exponent=exponent)
                 if bits(jd) != stated["tdb_one_double_bits"]:
                     raise Refusal(f"{what}: the file's conversion of the {side} point's TT parts is not the instant "
                                   f"asked, as one double")
@@ -279,25 +301,61 @@ def stencil(found: list[LatticePoint], *, reading: str, given: dict[str, dict] |
     return points
 
 
-def plan(points: list[Point]) -> list[dict]:
-    pieces = grid.chunks([p.epoch() for p in points])
+def exact_decimal(jd: float) -> str:
+    """The instant's exact decimal, every digit of it. ⭐ At 2^-8 this is also its shortest one, which the grid sends."""
+    return format(Decimal(jd), "f")
+
+
+def _rounded(value: Fraction, places: int) -> int:
+    """``value`` in units of 10^-places, to the nearest. ⛔ Refused on a tie, which printed digits do not settle."""
+    scaled = value * 10 ** places
+    if (scaled * 2).denominator == 1 and scaled.denominator != 1:
+        raise Refusal(f"{value} lies halfway between two printed values")
+    return round(scaled)
+
+
+def printed_jd(jd: float) -> str:
+    """The exact instant as the service's 9 decimals of a day would print it."""
+    units = _rounded(Fraction(jd), 9)
+    return f"{units // 10 ** 9}.{units % 10 ** 9:09d}"
+
+
+def printed_date(jd: float) -> str:
+    """The exact instant as the service's calendar would print it, to 0.0001 s."""
+    units = _rounded((Fraction(jd) - Fraction(4881175, 2)) * 86400, 4)  # from 1970-01-01, JD 2440587.5
+    moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=units // 10 ** 4)
+    month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[moment.month - 1]
+    return f"A.D. {moment.year:04d}-{month}-{moment:%d %H:%M:%S}.{units % 10 ** 4:04d}"
+
+
+def echoed_rounded(fields: tuple[str, ...], jd: float) -> bool:
+    """Whether a line's Julian date and calendar date are the exact instant's, each rounded to what is printed."""
+    return (fields[0].strip(), fields[1].strip()) == (printed_jd(jd), printed_date(jd))
+
+
+def plan(points: list[Point], *, exponent: int = ECHO_EXPONENT) -> list[dict]:
+    size, epochs = STEP_EXPONENTS[exponent], [p.epoch() for p in points]
+    pieces = [epochs[i:i + size] for i in range(0, len(epochs), size)]
     return [{"request_id": f"{grid.CORRECTION_SLUGS[CORRECTION]}-{TARGET['command']}-c{i:02d}",
              "correction": CORRECTION, "target": TARGET, "chunk": i, "instants": piece,
-             "query": grid.query_for(command=TARGET["command"], center=CENTER, correction=CORRECTION, instants=piece)}
+             "query": {**grid.query_for(command=TARGET["command"], center=CENTER, correction=CORRECTION,
+                                        instants=piece),
+                       "TLIST": "'" + ",".join(exact_decimal(e.jd_tdb) for e in piece) + "'"}}
             for i, piece in enumerate(pieces)]
 
 
-def cache_stem(cache: Path, *, digest: str, index: int) -> Path:
+def cache_stem(cache: Path, *, digest: str, index: int, size: int = grid.CHUNK_SIZE) -> Path:
     return (cache / CACHE_SUBDIRECTORY / "center_500_399" / f"corr_{grid.CORRECTION_SLUGS[CORRECTION]}"
-            / f"epochs_{digest[:16]}_by_{grid.CHUNK_SIZE}" / f"{TARGET['command']}-c{index:02d}")
+            / f"epochs_{digest[:16]}_by_{size}" / f"{TARGET['command']}-c{index:02d}")
 
 
-def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool,
+def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool, exponent: int = ECHO_EXPONENT,
          sleep: Callable[[float], None] | None = None, fetch: Callable[..., object] | None = None):
     sleep, fetch = sleep or time.sleep, fetch or retrieve
     out, version = [], None
+    echoed = echoed_rounded if exponent > ECHO_EXPONENT else None
     for index, request in enumerate(requests):
-        stem = cache_stem(cache, digest=digest, index=request["chunk"])
+        stem = cache_stem(cache, digest=digest, index=request["chunk"], size=STEP_EXPONENTS[exponent])
         if from_cache:
             got = grid.read_cached(request, stem)
         else:
@@ -306,7 +364,7 @@ def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool,
             stem.parent.mkdir(parents=True, exist_ok=True)
             got = grid.read_live(request, stem, sleep=sleep, fetch=fetch)
         response = grid.split(got.payload, query=request["query"])
-        version = grid.hold(response, request, center=CENTER, version=version)
+        version = grid.hold(response, request, center=CENTER, version=version, echoed=echoed)
         out.append((request, got, response))
         print(f"  {request['request_id']}: {len(response.data_rows)} instants, interface {version}, "
               f"resource {got.resource_sha256[:12]}... ({got.kind})", flush=True)
@@ -337,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache", default=HERE.parent / "cache", type=Path)
     parser.add_argument("--from-cache", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--step-exponent", type=int, choices=sorted(STEP_EXPONENTS), default=ECHO_EXPONENT,
+                        help="n: the step is 2^-n of a day (default %(default)s)")
     parser.add_argument("--tt-parts", type=Path, help=f"with --reading {GIVEN}: the time-argument file")
     parser.add_argument("--tt-parts-sha256")
     parser.add_argument("--tt-parts-produced-by", help="who produced the file, as its producer states it")
@@ -360,18 +420,19 @@ def main(argv: list[str] | None = None) -> int:
     print(describe_reserved_names())
     found = lattice(args.lattice, args.lattice_sha256)
     given = (given_parts(args.tt_parts, args.tt_parts_sha256, found) if args.reading == GIVEN else None)
-    points = stencil(found, reading=args.reading, given=given)
+    exponent = args.step_exponent
+    points = stencil(found, reading=args.reading, given=given, exponent=exponent)
     digest = grid.epoch_set_digest([p.epoch() for p in points])
-    requests = plan(points)
+    requests = plan(points, exponent=exponent)
     print(f"{len(found)} lattice instants, {len(points)} stencil instants (set {digest[:16]}), {len(requests)} "
-          f"requests; reading {args.reading}; as {USER_AGENT}", flush=True)
+          f"requests; reading {args.reading}; step 2^-{exponent} day; as {USER_AGENT}", flush=True)
     if args.plan_only:
         return 0
     values_path, record_path = args.out / VALUES_PATH, args.out / ACQUISITION_PATH
     for path in (values_path, record_path):
         if path.exists():
             raise Refusal(f"{path} exists; a record is never overwritten")
-    answered, version = read(requests, cache=args.cache, digest=digest, from_cache=args.from_cache)
+    answered, version = read(requests, cache=args.cache, digest=digest, from_cache=args.from_cache, exponent=exponent)
     kind = "cache_read" if args.from_cache else "live_request"
     first = answered[0][2]
     section = f"state_{grid.CORRECTION_SLUGS[CORRECTION]}"
@@ -395,12 +456,12 @@ def main(argv: list[str] | None = None) -> int:
             "corrections": [{"vec_corr": CORRECTION, "documented_as": grid.CORRECTIONS[CORRECTION]}],
             "lattice": {"sha256": args.lattice_sha256, "count": len(found),
                         "set_sha256": grid.epoch_set_digest([grid.Epoch(jd_tdb=p.jd, reasons=[]) for p in found])},
-            "reading": {"token": args.reading, "words": READINGS[args.reading]["words"],
+            "reading": {"token": args.reading, "words": in_step(READINGS[args.reading]["words"], exponent),
                         **({"time_argument_file": {"sha256": args.tt_parts_sha256, "count": len(given),
                                                    "produced_by": args.tt_parts_produced_by,
                                                    "conversion": args.tt_parts_conversion}} if given else {})},
-            "stencil": {"rule": STENCIL_RULE, **patterned("step_days", STEP_DAYS)},
-            "instants": {"count": len(points), "set_sha256": digest, "chunk_size": grid.CHUNK_SIZE},
+            "stencil": {"rule": in_step(STENCIL_RULE, exponent), **patterned("step_days", 2.0 ** -exponent)},
+            "instants": {"count": len(points), "set_sha256": digest, "chunk_size": STEP_EXPONENTS[exponent]},
             "queries": [{"request_id": r["request_id"], "query": [{"parameter": k, "value": v}
                                                                   for k, v in sorted(r["query"].items())],
                          "resource_sha256": g.resource_sha256} for r, g, _s in answered],
@@ -421,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
                  "host": host_record()},
         notes=["⛔ No rate is formed here: the rows are states at stencil instants.",
                "⛔ No conversion between time scales is made here; the reading named relates the parts to the instant.",
+               *([FINER_ECHO] if exponent > ECHO_EXPONENT else []),
                service.REPRODUCIBILITY_CONDITION, service.ACQUISITION_LIMIT],
     )
     written = write_jsonl(values_path, header, rows(answered, points))
