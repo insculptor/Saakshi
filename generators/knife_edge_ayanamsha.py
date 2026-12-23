@@ -66,6 +66,9 @@ FAULTS = sections.FAULTS
 #: TAI - UTC in whole seconds, by the first day on which it holds (IERS). ⛔ Typed here for this program alone.
 LEAPS = {"1999-01-01": 32, "2006-01-01": 33, "2009-01-01": 34, "2012-07-01": 35, "2015-07-01": 36, "2017-01-01": 37}
 TABLE_ENDS = "2027-01-01"
+#: ⛔ Names that stand in no file written here: the library's copyright holder and its authors. The library is named by
+#: its name and version, a data file by its name and digest.
+NOT_NAMED = re.compile(rb"astrodienst|alois\s+treindl|dieter\s+koch", re.IGNORECASE)
 
 
 # ======================================================================================
@@ -364,6 +367,17 @@ def emit(session: Session, instants: Sequence[tuple[str, float]], emission: Emis
                    [*planted, *record.rows])
 
 
+def without_the_holder(data_files: Mapping[str, Any]) -> dict[str, Any]:
+    """What the headers say of the data files, less who published them."""
+    return {**data_files, "files": [{k: v for k, v in one.items() if k != "publisher"} for one in data_files["files"]]}
+
+
+def require_not_named(paths: Sequence[Path]) -> None:
+    for path in paths:
+        if found := NOT_NAMED.search(path.read_bytes()):
+            raise Refusal(f"{path.name} names {found.group(0).decode('ascii')!r}")
+
+
 def labels_of(log: bytes, line: int) -> list[str]:
     lines = [json.loads(text) for text in log.decode("utf-8").splitlines()]
     found = [entry for entry in lines if entry["n"] == line]
@@ -412,7 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grid.require_binding()
         sections.require_constants()
         ephe = args.ephe_path.resolve()
-        data_files = grid.require_data_directory(ephe)
+        data_files = without_the_holder(grid.require_data_directory(ephe))
         with tempfile.TemporaryDirectory(prefix="knife-edge-") as root:
             empty, work, made = (Path(root).resolve() / name for name in ("empty", "work", "made"))
             for directory in (empty, work, made):
@@ -423,6 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             grid.require_empty(empty, "empty directory")
             grid.require_empty(work, "work directory")
             grid.require_data_directory(ephe)
+            require_not_named([made / path.name for path in names])
             # ⭐ The three come to their place together, after the last check.
             args.out.mkdir(parents=True, exist_ok=True)
             for path in names:

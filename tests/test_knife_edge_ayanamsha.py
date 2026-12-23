@@ -104,6 +104,40 @@ def test_each_planted_mistake_is_in_the_calls_and_not_in_the_second_program_s(se
             assert changed == {f"judged-{m}-{f}" for m in edge.FOUR for f in (edge.MEAN, edge.TRUE)}
 
 
+@pytest.fixture
+def reading(monkeypatch, tmp_path):
+    """The command ``read`` over a made-up pair, on a tree that need not be clean."""
+    from saakshi.fixture import Generator
+
+    monkeypatch.setattr(edge, "generator_for", lambda script: Generator(
+        repo="github.com/insculptor/Saakshi", script=f"generators/{Path(script).name}", commit="0" * 40))
+    plan = tmp_path / "plan.jsonl"
+    plan.write_text("".join(map(cs.line_of, edge.plan_lines(LABELS))), encoding="ascii", newline="\n")
+    return ["read", "--plan", str(plan), "--plan-sha256", cs.sha256(plan.read_bytes()), "--ephe-path", str(EPHE),
+            "--out", str(tmp_path / "out"), "--stem", "x"], tmp_path / "out"
+
+
+@needs_library
+def test_no_file_names_the_library_s_holder_or_an_author(reading):
+    args, out = reading
+    assert edge.main(args) == 0
+    files = sorted(out.iterdir())
+    assert [path.name for path in files] == ["x-ayanamsha.jsonl", "x-controls.jsonl", "x-faults.jsonl"]
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"astrodienst|treindl|dieter|publisher\"", text, re.IGNORECASE), path.name
+    named = json.loads((out / "x-controls.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "semo_18.se1" in json.dumps(named) and "sha256" in json.dumps(named)  # still by name and digest
+
+
+@needs_library
+def test_a_file_that_names_the_holder_is_refused_and_nothing_is_written(reading, monkeypatch, capsys):
+    args, out = reading
+    monkeypatch.setattr(edge, "without_the_holder", lambda data_files: data_files)
+    assert edge.main(args) == 2 and not out.exists()
+    assert "names" in capsys.readouterr().err
+
+
 def test_a_file_that_is_not_the_one_named_is_refused_and_nothing_is_written(tmp_path, capsys):
     log = tmp_path / "log.jsonl"
     log.write_text(json.dumps({"n": 1, "before": LABELS[0], "after": LABELS[1]}) + "\n")
