@@ -228,6 +228,9 @@ generators/              one script per record; each is a recorder
                              routines by name, and the ephemeris library's sidtime under both path
                              conditions, one call per fresh interpreter, with the controls that stand in
                              for the flag it does not return
+  sidereal_time_evidence.py  the same quantity at a plan's pairs, in the shape a reader asks for: the IAU
+                             library's values, two versions of the ephemeris library read warm, every
+                             control call as it was made, and four runs with a planted mistake or none
   house_sections.py          house cusps in four further sections, by the grid's own child and rows: the
                              edge of refusal, southern latitudes beside their mirrors, the method that
                              takes the Sun's declination, and the letter G; with a warm run, a permuted
@@ -334,6 +337,11 @@ python generators/sidereal_time_sections.py --sofa-build <dir> --sofa-source <sr
     --licence <copyr.lis> --terms-page <file> --instants <a numeric pin> --instants-sha256 <its digest> \
     --instants-section <a section holding tt_parts> --ephe-path <directory of .se1 files> \
     --earlier-readings <a record holding sidtime readings> --earlier-readings-sha256 <its digest> --out <a new directory>
+python generators/sidereal_time_evidence.py --plans <dir of the two plans> --ephe-path <directory of .se1 files> \
+    --sofa-build <dir> --sofa-source <src dir> --sofa-tarball <file> --licence <copyr.lis> --terms-page <file> \
+    --second-archive <file> --second-library <the library built from it> --second-record <its build record> \
+    --section-end-bits <a UT1 by its bits> --row-names <the reader's two row names> --out <a new directory>
+python tests/sidereal_time_checker.py <that directory> <dir of the two plans> <the same UT1 by its bits>
 python generators/house_sections.py --ephe-path <directory of .se1 files> \
     --earlier-readings <a record holding houses_armc readings> --earlier-readings-sha256 <its digest> \
     --out <a new directory>
