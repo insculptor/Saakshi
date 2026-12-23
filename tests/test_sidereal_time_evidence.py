@@ -49,7 +49,7 @@ def utc_to_jd(*instant):
     return 5.0 + S["leap"], 5.0
 def calc_ut(jd, body, word):
     source = 2 if word & 2 and files() else 4
-    return (100.0 + source, 0.0, 0.0, 0.0, 0.0, 0.0), 256 + source
+    return (100.0 + source, 0.0, 0.0, 0.0, 0.0, 0.0), source
 '''
 #: The second version's stand-in: another made-up course, called by the same signatures as the real one.
 LIBRARY = r'''
@@ -66,7 +66,7 @@ void swe_set_tid_acc(double x) { tidal = x; }
 double swe_sidtime(double jd) { return fmod(jd * 24.0657 + 0.001, 24.0); }
 int swe_calc_ut(double jd, int body, int word, double *xx, char *e) { int s = (word & 2) && holds("planet.se1") ? 2 : 4;
   if (body < 0) { strcpy(e, "no such body"); return -1; }
-  memset(xx, 0, 6 * sizeof *xx); xx[0] = 100.0 + s; return 256 + s; }
+  memset(xx, 0, 6 * sizeof *xx); xx[0] = 100.0 + s; return s; }
 void swe_set_sid_mode(int m, double a, double b) { mode = m; }
 double swe_get_ayanamsa_ut(double jd) { return 20.0 + mode; }
 void swe_set_delta_t_userdef(double x) { delta = x; delta_set = 1; }
@@ -220,6 +220,15 @@ def test_the_states_are_told_as_they_were_found(emitted):
     assert "invented day 20200630" in next(r for r in rows if r["state"] == "leap_second_table")["set_by"]
 
 
+def test_the_word_that_came_back_is_written_as_it_came(stand_ins, tmp_path, monkeypatch):
+    """A library that adds a bit to its word: the bit stands in every record, and the source is still read."""
+    (tmp_path / "swisseph.py").write_text(BINDING.replace("0.0), source", "0.0), 256 + source"))
+    monkeypatch.setattr(gen, "_CHILD", gen._CHILD.replace(str(stand_ins / "binding"), str(tmp_path)))
+    assert gen.main(arguments(stand_ins, tmp_path / "out")) == 0
+    _head, rows = checker.load(tmp_path / "out" / C1)
+    assert [c["ret"] for r in rows for _x, c in checker.readings(r["calls"]) if c["c"] == "K4w"] == [258, 260]
+
+
 def test_both_versions_states_are_said_and_a_difference_shows(stand_ins, tmp_path, monkeypatch, capsys):
     def said():
         lines = [x.split(" ", 2) for x in capsys.readouterr().err.splitlines() if x.startswith("state 2")]
@@ -269,6 +278,7 @@ def _swap(lines, a, b, member):
 V1, V2 = f"{checker.GRID}/sidereal-time-2.10.03.jsonl", f"{checker.GRID}/sidereal-time-2.10.04.jsonl"
 C1, C2 = (f"{checker.RECORDS}/sidereal-time-controls-{v}.jsonl" for v in ("2.10.03", "2.10.04"))
 F1 = f"{checker.RECORDS}/sidereal-time-faults-2.10.03.jsonl"
+S2 = f"{checker.RECORDS}/sidereal-time-survey-2.10.04.jsonl"
 
 MISTAKES = {
     "a row missing": (V1, lambda x: x.pop(3), "rows:"),
@@ -282,7 +292,7 @@ MISTAKES = {
     "a fresh process moved": (C2, lambda x: _bump(_process(x, "K3f-s253"), 0), "K3f:"),
     "the data files moved it": (C1, lambda x: _bump(_process(x, "K4"), 7), "K4:"),
     "a read-back moved in K4": (C1, lambda x: _bump(_process(x, "K4"), 8), "K4:"),
-    "one source for the Moon": (C1, lambda x: _process(x, "K4")[1][-1].update(ret=260), "K4w:"),
+    "one source for the Moon": (C1, lambda x: _process(x, "K4")[1][-1].update(ret=4), "K4w:"),
     "one value for the Moon": (C2, lambda x: _process(x, "K4")[1][-1].update(out=_process(x, "K4w")[1][-1]["out"]), "K4w:"),
     "the exchange did nothing": (C1, lambda x: _process(x, "K6x")[0][-1].update(out=_process(x, "K3f-s000")[0][-1]["out"]),
                                  "K6x:"),
@@ -302,6 +312,9 @@ MISTAKES = {
         sidereal_time={"class": "tolerance", "band": 0.0, "unit": "degree"}), "head:"),
     "the model's scales exchanged": (checker.MODEL, lambda x: x[5].update(
         ut1_parts_bits=x[5]["tt_parts_bits"], tt_parts_bits=x[5]["ut1_parts_bits"]), "model:"),
+    "a model row without its unit": (checker.MODEL, lambda x: x[5].pop("unit"), "model:"),
+    "a word that the survey does not hold": (S2, lambda x: x.pop(), "survey:"),
+    "a word read as the other source": (S2, lambda x: x[4].update(ephemeris_requested="moshier"), "survey:"),
     "a chart's row missing": (checker.MODEL, lambda x: x.pop(), "model:"),
     "the clean run is not clean": (F1, lambda x: _bump(_process(x, "K3p", "clean"), 1), "faults: clean"),
     "a fault left out": (F1, lambda x: x.__setitem__(slice(None), [r for r in x if r.get("run") != "pairs_exchanged"]),

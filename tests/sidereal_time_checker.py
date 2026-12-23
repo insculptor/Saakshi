@@ -307,7 +307,7 @@ def check_model(out: Path, plan: list[dict[str, Any]], charts: list[dict[str, An
         return [*found, "model: rows missing, doubled, unexpected or out of order"]
     for r, p in zip(rows, lines):
         if set(r) != {"record", "section", "epoch_id", "ut1_parts", "ut1_parts_bits", "tt_parts", "tt_parts_bits", "value",
-                      "value_bits"} or r["section"] != "apparent_sidereal_time" or not math.isfinite(r["value"][0]):
+                      "value_bits", "unit"} or r["unit"] != "radian" or r["section"] != "apparent_sidereal_time" or not math.isfinite(r["value"][0]):
             found.append(f"model: {p['id']} is not of its form")
         if [r["ut1_parts_bits"], r["tt_parts_bits"]] != [p["ut1_parts_bits"], p["tt_parts_bits"]]:
             found.append(f"model: {p['id']} is wrongly paired")
@@ -342,9 +342,16 @@ def check(out: Path, plans: Path, end: float) -> list[str]:
     header, rows = load(out / survey)
     found += check_head(header, SECOND, host)
     told = {r["entry_point"]: (r["accepts_ephemeris_flag"], r["reports_answering_ephemeris"], r["returns_ephemeris_flag"])
-            for r in rows}
-    if len(rows) != 3 or told != {"sidtime": (False,) * 3, "calc_ut": (True,) * 3, "get_tid_acc": (False,) * 3} or any(
-            r["finding"] != "flag_reporting" for r in rows):
+            for r in rows if r["finding"] == "flag_reporting"}
+    # The words that the Moon is asked with, each read as the source it stands for, and what came back for it.
+    words = [(r["entry_point"], r["requested"], r["ephemeris_requested"], r["nutation"], r["data_files"], r["jd_bits"],
+              r["words_that_came_back"]) for r in rows if r["finding"] == "word_reading"]
+    moons = {r["ret"] for x in load(out / f"{RECORDS}/sidereal-time-controls-{SECOND}.jsonl")[1]
+             for _c, r in readings(x["calls"]) if r["c"] == "K4w"}
+    if words != [("calc_ut", 2, "swiss_file", "default", "present", J2000, {"moon": 2}),
+                 ("calc_ut", 4, "moshier", "default", "absent", J2000, {"moon": 4})] or moons != {2, 4}:
+        found.append(f"survey: the words {words}")
+    if len(rows) != 5 or told != {"sidtime": (False,) * 3, "calc_ut": (True,) * 3, "get_tid_acc": (False,) * 3}:
         found.append(f"survey: {told}")
     header, rows = load(out / states)
     found += check_head(header, SECOND, host)

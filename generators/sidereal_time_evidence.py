@@ -444,12 +444,12 @@ def survey(session: Session) -> list[dict[str, Any]]:
     def one(condition: str, *call: Any) -> Any:
         with Process(session, "survey", condition) as process:
             return process.ask(*call, read=lambda r: {"_returned": r})["_returned"]
-    came = {}
+    words, came = {}, {}
     for condition, asked in (("absent", "absent"), ("absent", "present"), ("present", "present")):
         values, word = one(condition, "calc_ut", J2000, MOON, SOURCE[asked])
         if len(values) != 6 or not isinstance(word, int):
             raise Refusal("calc_ut returned another shape than six numbers and a word")
-        came[condition, asked] = word & SOURCE_BITS
+        words[condition, asked], came[condition, asked] = word, word & SOURCE_BITS
     if came["absent", "absent"] != SOURCE["absent"] or came["present", "present"] != SOURCE["present"]:
         raise Refusal(f"calc_ut answered from other sources than it could be asked for: {came}")
     for function in ((FUNCTION, J2000), ("get_tid_acc",)):
@@ -464,9 +464,14 @@ def survey(session: Session) -> list[dict[str, Any]]:
              f"({SOURCE['present']}) returned {came['absent', 'present']}; with the pinned files on the path the data-file "
              f"request returned {came['present', 'present']}"),
             ("get_tid_acc", "the tidal constant in force", False, False, "a bare double", bare)]
-    return [{"finding": "flag_reporting", "entry_point": name, "quantity_returned": quantity,
-             "accepts_ephemeris_flag": word, "reports_answering_ephemeris": reporting, "returns_ephemeris_flag": word,
-             "returns": returns, "evidence": evidence} for name, quantity, word, reporting, returns, evidence in rows]
+    flags = [{"finding": "flag_reporting", "entry_point": name, "quantity_returned": quantity,
+              "accepts_ephemeris_flag": word, "reports_answering_ephemeris": reporting, "returns_ephemeris_flag": word,
+              "returns": returns, "evidence": evidence} for name, quantity, word, reporting, returns, evidence in rows]
+    # ⭐ What each word asked of the Moon requests, and the word that came back for it, whole.
+    return flags + [{"finding": "word_reading", "entry_point": "calc_ut", "requested": SOURCE[condition],
+                     "ephemeris_requested": cs.SOURCE_NAME[condition], "nutation": "default", "data_files": condition,
+                     **patterned("jd", J2000), "words_that_came_back": {"moon": words[condition, condition]}}
+                    for condition in ("present", "absent")]
 
 
 #: The invented day that the planted leap-second file ends with a sixty-first second, and the instant read after it.
@@ -566,7 +571,7 @@ def model_rows(pairs: Sequence[Pair], run: Callable[[Sequence[Sequence[str]]], A
     if first != second:
         raise Refusal("the driver's two runs did not give the same bits")
     return [{"section": MODEL, "epoch_id": p.id, **patterned("ut1_parts", [unbits(x) for x in p.ut1]),
-             **patterned("tt_parts", [unbits(x) for x in p.tt]), **patterned("value", [unbits(a[MODEL])])}
+             **patterned("tt_parts", [unbits(x) for x in p.tt]), **patterned("value", [unbits(a[MODEL])]), "unit": "radian"}
             for p, a in zip(pairs, first, strict=True)]
 
 
@@ -705,7 +710,8 @@ def emit(sessions: Mapping[str, Session], pairs: Sequence[Pair], emission: Emiss
         record), [*rows, *record.rows])
     emission.add(f"{RECORDS_AT}/sidereal-time-survey-{SECOND}.jsonl", emission.record(
         second.library, "What three functions of the library's second version accept and return",
-        "which of these functions take or return an ephemeris flag"), surveyed)
+        "which of these functions take or return an ephemeris flag, and what each word asked of the Moon requests"),
+        surveyed)
     emission.add(f"{RECORDS_AT}/library-state-{SECOND}.jsonl", emission.record(
         second.library, "What the library's second version keeps between calls, and what closing it does",
         "what a close and a new path do to each of four states of the library's process, each set, closed and read back"),
