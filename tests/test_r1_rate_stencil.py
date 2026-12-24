@@ -510,3 +510,100 @@ def test_a_step_not_listed_or_not_the_files_is_refused(stand_ins, tmp_path):
     with pytest.raises(s.Refusal, match="formed here are not the file's"):
         _emit_given(tmp_path, lat, ld, tt, td, "p", "--step-exponent", "13")
     assert not stand_ins.calls
+
+
+# ---- the bodies as an argument, each at its own step ----------------------------------------------------------------
+
+
+def _by_body(tmp_path, n=3):
+    """A lattice, and one hand-off for each step: the options of a run over three bodies at two steps."""
+    lat, ld = _lattice_file(tmp_path, range(K0, K0 + n))
+    fine, fd = _fine_given(tmp_path, n)
+    coarse, cd = _given_file(tmp_path, _given_rows(range(K0, K0 + n)), name="coarse.jsonl")
+    options = ["--steps", "10=13,301=8,4=13", "--chunk-size", "4"]
+    for path, digest, name in ((fine, fd, "fine"), (coarse, cd, "coarse")):
+        options += ["--tt-parts", str(path), "--tt-parts-sha256", digest, "--tt-parts-produced-by", f"by {name}",
+                    "--tt-parts-conversion", f"conversion-{name}"]
+    return lat, ld, options
+
+
+def _run_by_body(tmp_path, lat, ld, options, name, *extra):
+    out = tmp_path / name
+    s.main(["--lattice", str(lat), "--lattice-sha256", ld, "--reading", s.GIVEN, "--out", str(out), "--cache",
+            str(tmp_path / "cache"), "--budget-row", "placeholder-row", *options, *extra])
+    return [json.loads(x) for x in (out / s.VALUES_PATH).read_text().splitlines()]
+
+
+@pytest.fixture
+def dated(monkeypatch):
+    service = _Dated()
+    monkeypatch.setattr(s, "retrieve", service)
+    monkeypatch.setattr(s, "generator_for", lambda script: IDENTITY)
+    monkeypatch.setattr(s.time, "sleep", lambda x: None)
+    return service
+
+
+def test_each_body_is_asked_at_its_own_step_and_every_row_says_which(dated, tmp_path):
+    lat, ld, options = _by_body(tmp_path)
+    header, *rows = _run_by_body(tmp_path, lat, ld, options, "live")
+    assert [(q["COMMAND"], q["TLIST"].count(",") + 1) for q in dated.calls] == [
+        ("'10'", 4), ("'10'", 2), ("'301'", 4), ("'301'", 2), ("'4'", 4), ("'4'", 2)]
+    assert [r["target"] for r in rows] == [10] * 6 + [301] * 6 + [4] * 6
+    step = {10: FINE, 301: H, 4: FINE}
+    for r in rows:
+        sign = 1 if r["stencil"] == "plus" else -1
+        assert Fraction(r["jd_tdb"]) == Fraction(r["lattice_jd_tdb"]) + sign * Fraction(step[r["target"]])
+        assert r["delta_t"] == 2 * step[r["target"]]
+    for body in step:
+        own = [(r["lattice_jd_tdb_bits"], r["stencil"]) for r in rows if r["target"] == body]
+        assert len(set(own)) == len(own) == 6
+    request = header["request"]
+    assert [(b["target"], b["step_days"], b["instants"]) for b in request["stencil"]["by_body"]] == [
+        (10, FINE, 6), (301, H, 6), (4, FINE, 6)]
+    assert "step_days" not in request["stencil"] and "2^-8" not in request["stencil"]["rule"]
+    assert request["instants"]["count"] == 12 and request["instants"]["chunk_size"] == 4
+    assert [t["command"] for t in request["targets"]] == ["10", "301", "4"]
+    assert [(f["step_days"], f["conversion"]) for f in request["reading"]["time_argument_files"]] == [
+        (FINE, "conversion-fine"), (H, "conversion-coarse")]
+    assert "time_argument_file" not in request["reading"] and "Mercury" not in header["title"]
+
+
+def test_the_run_over_bodies_is_the_same_from_the_cache_and_sends_nothing(dated, tmp_path):
+    lat, ld, options = _by_body(tmp_path)
+    live = _run_by_body(tmp_path, lat, ld, options, "live")
+    sent = len(dated.calls)
+    assert _run_by_body(tmp_path, lat, ld, options, "again", "--from-cache") == live and len(dated.calls) == sent
+
+
+def test_mercury_named_as_a_body_has_the_rows_of_mercury_alone(dated, tmp_path):
+    lat, ld = _lattice_file(tmp_path, range(K0, K0 + 5))
+    tt, td = _fine_given(tmp_path, 5)
+    alone = _emit_given(tmp_path, lat, ld, tt, td, "alone", "--step-exponent", "13") / s.VALUES_PATH
+    named = _emit_given(tmp_path, lat, ld, tt, td, "named", "--steps", "199=13", "--chunk-size", "50") / s.VALUES_PATH
+    assert alone.read_text().splitlines()[1:] == named.read_text().splitlines()[1:]
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda o: o[:2] + o[4:], "needs --chunk-size"),
+    (lambda o: ["--steps", "10=13,301=8,4=13", "--chunk-size", "76", *o[4:]], "from 1 to 75"),
+    (lambda o: ["--steps", "301=8,10=13,4=13", *o[2:]], "subsequence"),
+    (lambda o: ["--steps", "10=13,301=8,399=13", *o[2:]], "subsequence"),
+    (lambda o: ["--steps", "10=13,301=8,10=13", *o[2:]], "named twice"),
+    (lambda o: ["--steps", "10=13,301=9", *o[2:]], "not a step taken here"),
+    (lambda o: ["--steps", "10=13,301", *o[2:]], "not <body>=<exponent>"),
+    (lambda o: [*o, "--step-exponent", "8"], "refused beside --steps"),
+    (lambda o: o[:12], "once for each distinct step"),
+    (lambda o: [*o[:4], *o[12:], *o[4:12]], "formed here are not the file's"),
+])
+def test_a_list_of_steps_that_is_not_one_is_refused_before_any_request(dated, tmp_path, change, why):
+    lat, ld, options = _by_body(tmp_path)
+    with pytest.raises(s.Refusal, match=why):
+        _run_by_body(tmp_path, lat, ld, change(options), "o")
+    assert not dated.calls
+
+
+def test_a_chunk_size_without_a_list_of_steps_is_refused(stand_ins, tmp_path):
+    path, digest = _lattice_file(tmp_path, [K0])
+    with pytest.raises(s.Refusal, match="refused without --steps"):
+        _emit(tmp_path, path, digest, "o", "--chunk-size", "10")
+    assert not stand_ins.calls

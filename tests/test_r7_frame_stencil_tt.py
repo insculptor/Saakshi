@@ -220,3 +220,57 @@ def test_the_step_is_an_argument_and_the_other_steps_points_are_refused(tmp_path
     old, olds = _values(tmp_path)
     with pytest.raises(st.Refusal, match="2\\^-13 d, exactly"):
         st.form_rows(old, olds, h, hs, 13)
+
+
+# ---- each body at its own step, the hand-off in several files -------------------------------------------------------
+
+STEPS = {10: 13, 301: 8}
+
+
+def _two_steps(tmp_path: Path):
+    values, files = [], []
+    for body, n in STEPS.items():
+        hand_off = []
+        for k, tk in enumerate(LATTICE):
+            for side, sign in (("minus", -1), ("plus", 1)):
+                p, f = tk + sign * 2.0 ** -n, FRACTION * (1 + k)
+                values.append({"record": "row", "target": body, "jd_tdb": p, "jd_tdb_bits": bits(p), "stencil": side,
+                               "lattice_jd_tdb_bits": bits(tk)})
+                hand_off.append({"record": "row", "jd_tdb": p, "jd_tdb_bits": bits(p), "tt_parts": [p, f],
+                                 "tt_parts_bits": [bits(p), bits(f)], "parent_jd_tdb_bits": bits(tk), "side": side,
+                                 "tdb_round_trip_one_double_bits": bits(p)})
+        path = tmp_path / f"hand-off-{n}.jsonl"
+        files.append((path, _write(path, hand_off)))
+    path = tmp_path / "both.jsonl"
+    return (path, _write(path, values)), files
+
+
+def test_two_steps_and_two_hand_offs_make_one_file_and_hold(tmp_path: Path, monkeypatch) -> None:
+    (v, vs), files = _two_steps(tmp_path)
+    monkeypatch.setattr(st, "generator_for", lambda path: type("G", (), {"repo": "r", "script": "s", "commit": "0" * 40}))
+    options = [x for path, digest in files for x in ("--tt-parts", str(path), "--tt-parts-sha256", digest)]
+    words = [x for name in ("fine", "coarse") for x in ("--tt-parts-produced-by", name, "--tt-parts-conversion", name)]
+    assert st.main(["form", "--values", str(v), "--values-sha256", vs, *options, *words, "--steps", "10=13,301=8",
+                    "--out", str(tmp_path / "out")]) == 0
+    header, *rows = [json.loads(x) for x in (tmp_path / "out" / st.TIME_ARGUMENT_PATH).read_text().splitlines()]
+    assert len(rows) == header["count"] == 8 and [r["jd_tdb"] for r in rows] == sorted(r["jd_tdb"] for r in rows)
+    assert [t["conversion"] for t in header["tt_parts"]] == ["fine", "coarse"] and "2^-8" not in header["rule"]
+    assert [(x["target"], x["step_days"]) for x in header["steps"]] == [(10, 2.0 ** -13), (301, 2.0 ** -8)]
+    frame = tmp_path / "frame.jsonl"
+    digest = _write(frame, [{"record": "row", "section": "nutation", **{k: r[k] for k in ("jd_tdb_bits", "tt_parts_bits")}}
+                            for r in rows])
+    assert st.main(["hold", "--frame", str(frame), "--frame-sha256", digest, *options]) == 0
+    with pytest.raises(st.Refusal, match="does not name"):
+        st.hold(frame, digest, *files[0])
+
+
+def test_a_body_at_another_bodys_step_or_without_one_is_refused(tmp_path: Path) -> None:
+    (v, vs), files = _two_steps(tmp_path)
+    for steps, why in (({10: 13, 301: 13}, "2\\^-13 d, exactly"), ({10: 13}, "no step is named for the body 301"),
+                       ({**STEPS, 4: 13}, "no row of the bodies \\[4\\]")):
+        with pytest.raises(st.Refusal, match=why):
+            st.form_rows(v, vs, *files[0], steps, files[1:])
+    with pytest.raises(st.Refusal, match="no row for 4 of the 8"):
+        st.form_rows(v, vs, *files[0], STEPS)
+    with pytest.raises(st.Refusal, match="a second row for one point"):
+        st.form_rows(v, vs, *files[0], STEPS, [files[1], files[1]])

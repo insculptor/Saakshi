@@ -197,3 +197,51 @@ def test_an_instant_where_no_body_asked_for_has_a_geocentric_position_is_refused
     grid, digest = _grid(tmp_path, rows=rows)
     with pytest.raises(d.Refusal, match="carry neither difference"):
         _run(tmp_path, grid, digest)
+
+
+# ---- which bodies at which instants, by a file ----------------------------------------------------------------------
+
+
+def _elements(tmp_path, pairs):
+    path = tmp_path / "elements.jsonl"
+    path.write_text("".join(json.dumps(x) + "\n" for x in [
+        {"record": "header"}, *({"record": "row", "jd_tdb_bits": bits(jd), "target": t} for jd, t in pairs)]))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _run_elements(tmp_path, pairs, sha=None, targets="10,301"):
+    grid, digest = _grid(tmp_path)
+    path, own = _elements(tmp_path, pairs)
+    d.main(["--grid", str(grid), "--grid-sha256", digest, "--targets", targets, "--out", str(tmp_path / "out"),
+            "--elements", str(path), "--elements-sha256", sha or own])
+    lines = (tmp_path / "out" / d.VALUES_PATH).read_text().splitlines()
+    return json.loads(lines[0]), [json.loads(x) for x in lines[1:]], own
+
+
+def test_only_the_pairs_the_file_names_are_written(stamped, tmp_path):
+    pairs = [(JD[0], 10), (JD[1], 301), (JD[2], 10)]
+    header, rows, digest = _run_elements(tmp_path, pairs)
+    assert [(r["jd_tdb"], r["target"]) for r in rows] == [(JD[0], 10), (JD[1], 301), (JD[1], 301), (JD[2], 10)]
+    assert header["request"]["elements"] == {"sha256": digest, "count": 3}
+
+
+@pytest.mark.parametrize("pairs, match", [
+    ([(JD[0], 10), (JD[1], 301)], "instants are not"),
+    ([(JD[0], 10), (JD[1], 301), (JD[2], 10), (2470000.5, 10)], "instants are not"),
+    ([(jd, 10) for jd in JD], "bodies are"),
+    ([(JD[0], 10), (JD[0], 10), (JD[1], 301), (JD[2], 10)], "a second row"),
+])
+def test_a_file_of_elements_that_is_not_the_grids_is_refused(stamped, tmp_path, pairs, match):
+    with pytest.raises(d.Refusal, match=match):
+        _run_elements(tmp_path, pairs)
+    with pytest.raises(d.Refusal, match="elements file's sha256"):
+        _run_elements(tmp_path, pairs, sha="0" * 64)
+
+
+def test_a_pair_the_grid_has_no_difference_for_is_refused(stamped, tmp_path):
+    with pytest.raises(d.Refusal, match="carry neither difference"):
+        _run_elements(tmp_path, [(JD[0], 10), (JD[1], 199), (JD[2], 10)], targets="10,199")
+    grid, digest = _grid(tmp_path)
+    with pytest.raises(d.Refusal, match="go together"):
+        d.main(["--grid", str(grid), "--grid-sha256", digest, "--targets", "10", "--out", str(tmp_path / "o"),
+                "--elements", str(grid)])

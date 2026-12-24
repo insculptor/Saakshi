@@ -21,6 +21,11 @@ as printed, with its bit pattern.
   256th above holds of 2^-n and of a 2^n-th). ⭐ At a step finer than 2^-8 the service's 9 decimals cannot hold the
   instant: each line is then held to the exact instant **rounded to 9 decimals**, and its calendar date to the exact
   instant rounded to the 0.0001 s it prints. ⚠ That is what was printed, not proof of what was computed with.
+* ⭐ **The bodies are an argument too** (``--steps 10=13,301=8,...``: each body's own step, in the grid's order of
+  bodies; Mercury alone at ``--step-exponent`` unless named). Every body is asked at every lattice instant plus and
+  minus **its own** step, body by body; the header says each body's step, and each row its body. The instants in one
+  request are then named as well (``--chunk-size``). The given reading takes one time-argument file for each distinct
+  step, in the order the steps are first named.
 * ⭐ **Everything else is the geocentric grid's, by import**: the request (frame, system, scale, units, table), the
   response's split, every statement each answer is held to (DE441 for the body and the centre; every instant echoed),
   the live and cache-read paths.
@@ -29,9 +34,10 @@ as printed, with its bit pattern.
 
 Usage:
     python generators/r1_rate_stencil.py --lattice FILE --lattice-sha256 HEX --reading TOKEN --out DIR
-        --budget-row ROW [--step-exponent N] [--cache DIR] [--from-cache] [--plan-only]
+        --budget-row ROW [--step-exponent N | --steps LIST --chunk-size N] [--cache DIR] [--from-cache] [--plan-only]
         [--tt-parts FILE --tt-parts-sha256 HEX --tt-parts-produced-by TEXT --tt-parts-conversion TOKEN]
-    (the four --tt-parts options are required with the reading given-tt, and refused with any other)
+    (the four --tt-parts options are required with the reading given-tt, once for each distinct step, and refused with
+    any other)
 """
 
 from __future__ import annotations
@@ -57,7 +63,7 @@ for _path in (str(HERE.parent / "src"), str(HERE)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from saakshi import service  # noqa: E402
+from saakshi import service, steps  # noqa: E402
 from saakshi.acquisition import USER_AGENT, AcquisitionError, retrieve  # noqa: E402
 from saakshi.fixture import Header, bits, describe_reserved_names, patterned, write_jsonl  # noqa: E402
 from saakshi.provenance import generator_for, host_record, today  # noqa: E402
@@ -71,6 +77,8 @@ ACQUISITION_PATH = "service/r1-rate-stencil-acquisition.jsonl"
 CACHE_SUBDIRECTORY = "r1-rate-stencil"
 CENTER = "500@399"
 TARGET = {"command": "199", "label": "Mercury", "point": "body_centre"}
+#: The bodies that may be named, by their NAIF code: the grid's, in the grid's order.
+BODIES: dict[int, dict[str, str]] = {int(t["command"]): t for t in grid.TARGETS}
 CORRECTION = "LT+S"
 Refusal = grid.Refusal
 
@@ -179,6 +187,11 @@ def lattice(path: Path, expected_sha256: str) -> list[LatticePoint]:
 def in_step(words: str, exponent: int) -> str:
     """This generator's words with the step named: written for 2^-8, and unchanged there."""
     return words.replace("2^-8", f"2^-{exponent}")
+
+
+def in_each_step(words: str) -> str:
+    """The same words where each body has a step of its own."""
+    return words.replace("2^-8", "h") + "; h is the body's own step, as request.stencil.by_body names it"
 
 
 def _held(total: float, exponent: int, *, what: str) -> float:
@@ -333,29 +346,35 @@ def echoed_rounded(fields: tuple[str, ...], jd: float) -> bool:
     return (fields[0].strip(), fields[1].strip()) == (printed_jd(jd), printed_date(jd))
 
 
-def plan(points: list[Point], *, exponent: int = ECHO_EXPONENT) -> list[dict]:
-    size, epochs = STEP_EXPONENTS[exponent], [p.epoch() for p in points]
+def plan(points: list[Point], *, exponent: int = ECHO_EXPONENT, target: dict[str, str] = TARGET,
+         size: int | None = None) -> list[dict]:
+    """One body's requests: its points in time order, ``size`` to a request (the step's own number unless named)."""
+    size, epochs = size or STEP_EXPONENTS[exponent], [p.epoch() for p in points]
     pieces = [epochs[i:i + size] for i in range(0, len(epochs), size)]
-    return [{"request_id": f"{grid.CORRECTION_SLUGS[CORRECTION]}-{TARGET['command']}-c{i:02d}",
-             "correction": CORRECTION, "target": TARGET, "chunk": i, "instants": piece,
-             "query": {**grid.query_for(command=TARGET["command"], center=CENTER, correction=CORRECTION,
+    digest = grid.epoch_set_digest(epochs)
+    return [{"request_id": f"{grid.CORRECTION_SLUGS[CORRECTION]}-{target['command']}-c{i:02d}",
+             "correction": CORRECTION, "target": target, "chunk": i, "instants": piece,
+             "exponent": exponent, "size": size, "set_sha256": digest,
+             "query": {**grid.query_for(command=target["command"], center=CENTER, correction=CORRECTION,
                                         instants=piece),
                        "TLIST": "'" + ",".join(exact_decimal(e.jd_tdb) for e in piece) + "'"}}
             for i, piece in enumerate(pieces)]
 
 
-def cache_stem(cache: Path, *, digest: str, index: int, size: int = grid.CHUNK_SIZE) -> Path:
+def cache_stem(cache: Path, *, digest: str, index: int, size: int = grid.CHUNK_SIZE,
+               command: str = TARGET["command"]) -> Path:
     return (cache / CACHE_SUBDIRECTORY / "center_500_399" / f"corr_{grid.CORRECTION_SLUGS[CORRECTION]}"
-            / f"epochs_{digest[:16]}_by_{size}" / f"{TARGET['command']}-c{index:02d}")
+            / f"epochs_{digest[:16]}_by_{size}" / f"{command}-c{index:02d}")
 
 
-def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool, exponent: int = ECHO_EXPONENT,
+def read(requests: list[dict], *, cache: Path, from_cache: bool,
          sleep: Callable[[float], None] | None = None, fetch: Callable[..., object] | None = None):
     sleep, fetch = sleep or time.sleep, fetch or retrieve
     out, version = [], None
-    echoed = echoed_rounded if exponent > ECHO_EXPONENT else None
     for index, request in enumerate(requests):
-        stem = cache_stem(cache, digest=digest, index=request["chunk"], size=STEP_EXPONENTS[exponent])
+        echoed = echoed_rounded if request["exponent"] > ECHO_EXPONENT else None
+        stem = cache_stem(cache, digest=request["set_sha256"], index=request["chunk"], size=request["size"],
+                          command=request["target"]["command"])
         if from_cache:
             got = grid.read_cached(request, stem)
         else:
@@ -371,12 +390,12 @@ def read(requests: list[dict], *, cache: Path, digest: str, from_cache: bool, ex
     return out, version
 
 
-def rows(answered, points: list[Point]) -> list[dict]:
-    """The grid's rows, each with its instant's bits beside it."""
-    by_key = {bits(p.jd_tdb): p for p in points}
+def rows(answered, points: dict[int, list[Point]]) -> list[dict]:
+    """The grid's rows, each with its instant's bits beside it. ``points``: each body's own, by its code."""
+    by_key = {(body, bits(p.jd_tdb)): p for body, own in points.items() for p in own}
     out = []
     for row in grid.rows_for(answered, center=CENTER):
-        p = by_key.pop(row["jd_tdb_bits"])
+        p = by_key.pop((row["target"], row["jd_tdb_bits"]))
         out.append({**row, "stencil": p.side, **patterned("tt_parts", list(p.tt_parts)),
                     **patterned("lattice_jd_tdb", p.parent_jd), **patterned("lattice_tt_parts", list(p.parent_parts)),
                     **patterned("delta_t", p.delta_t), "reasons": list(p.reasons)})
@@ -395,22 +414,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache", default=HERE.parent / "cache", type=Path)
     parser.add_argument("--from-cache", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
-    parser.add_argument("--step-exponent", type=int, choices=sorted(STEP_EXPONENTS), default=ECHO_EXPONENT,
-                        help="n: the step is 2^-n of a day (default %(default)s)")
-    parser.add_argument("--tt-parts", type=Path, help=f"with --reading {GIVEN}: the time-argument file")
-    parser.add_argument("--tt-parts-sha256")
-    parser.add_argument("--tt-parts-produced-by", help="who produced the file, as its producer states it")
-    parser.add_argument("--tt-parts-conversion", help="the conversion the file made, as a token")
+    parser.add_argument("--step-exponent", type=int, choices=sorted(STEP_EXPONENTS),
+                        help=f"n: the step is 2^-n of a day (default {ECHO_EXPONENT}), for Mercury alone")
+    parser.add_argument("--steps", help="<body>=<n>,...: each body's own step, in the grid's order of bodies")
+    parser.add_argument("--chunk-size", type=int, help="with --steps, and required there: the instants in one request")
+    parser.add_argument("--tt-parts", type=Path, action="append",
+                        help=f"with --reading {GIVEN}: the time-argument file, one for each distinct step")
+    parser.add_argument("--tt-parts-sha256", action="append")
+    parser.add_argument("--tt-parts-produced-by", action="append",
+                        help="who produced the file, as its producer states it")
+    parser.add_argument("--tt-parts-conversion", action="append", help="the conversion the file made, as a token")
     args = parser.parse_args(argv)
+    by_body = args.steps is not None
+    if by_body:
+        if args.step_exponent is not None:
+            raise Refusal("--step-exponent is Mercury's alone, and is refused beside --steps")
+        if args.chunk_size is None or not 1 <= args.chunk_size <= grid.CHUNK_SIZE:
+            raise Refusal(f"--steps needs --chunk-size, from 1 to {grid.CHUNK_SIZE}")
+        try:
+            step_of = steps.parse(args.steps, allowed=STEP_EXPONENTS)
+        except steps.StepError as exc:
+            raise Refusal(str(exc)) from None
+        if list(step_of) != [b for b in BODIES if b in step_of]:
+            raise Refusal(f"--steps: the bodies are not a subsequence of {list(BODIES)}")
+    else:
+        if args.chunk_size is not None:
+            raise Refusal("--chunk-size is refused without --steps: the step's own number is used")
+        step_of = {int(TARGET["command"]): args.step_exponent or ECHO_EXPONENT}
+    exponents = list(dict.fromkeys(step_of.values()))
     tt_options = (args.tt_parts, args.tt_parts_sha256, args.tt_parts_produced_by, args.tt_parts_conversion)
     if args.reading == GIVEN:
         if any(x is None for x in tt_options):
             raise Refusal(f"--reading {GIVEN} needs --tt-parts, --tt-parts-sha256, --tt-parts-produced-by and "
                           "--tt-parts-conversion")
-        for text, what in ((args.tt_parts_produced_by, "--tt-parts-produced-by"),
-                           (args.tt_parts_conversion, "--tt-parts-conversion")):
-            if not text or text != text.strip():
+        for texts, what in ((args.tt_parts_produced_by, "--tt-parts-produced-by"),
+                            (args.tt_parts_conversion, "--tt-parts-conversion")):
+            if any(not text or text != text.strip() for text in texts):
                 raise Refusal(f"{what} is empty or padded")
+        if any(len(x) != len(exponents) for x in tt_options):
+            raise Refusal(f"each --tt-parts option is given once for each distinct step: {len(exponents)} here")
     elif any(x is not None for x in tt_options):
         # ⛔ Given beside a split reading, they would be read by nothing: refused, never ignored.
         raise Refusal(f"the --tt-parts options are refused with the reading {args.reading!r}")
@@ -419,26 +461,40 @@ def main(argv: list[str] | None = None) -> int:
     generator = None if args.plan_only else generator_for(HERE / Path(SCRIPT).name)
     print(describe_reserved_names())
     found = lattice(args.lattice, args.lattice_sha256)
-    given = (given_parts(args.tt_parts, args.tt_parts_sha256, found) if args.reading == GIVEN else None)
-    exponent = args.step_exponent
-    points = stencil(found, reading=args.reading, given=given, exponent=exponent)
-    digest = grid.epoch_set_digest([p.epoch() for p in points])
-    requests = plan(points, exponent=exponent)
-    print(f"{len(found)} lattice instants, {len(points)} stencil instants (set {digest[:16]}), {len(requests)} "
-          f"requests; reading {args.reading}; step 2^-{exponent} day; as {USER_AGENT}", flush=True)
+    given = {n: given_parts(path, sha256, found) for n, path, sha256
+             in zip(exponents, args.tt_parts or (), args.tt_parts_sha256 or ())}
+    at_step = {n: stencil(found, reading=args.reading, given=given.get(n), exponent=n) for n in exponents}
+    points = {body: at_step[n] for body, n in step_of.items()}
+    requests = [request for body, n in step_of.items()
+                for request in plan(points[body], exponent=n, target=BODIES[body], size=args.chunk_size)]
+    asked = {bits(p.jd_tdb): p for own in at_step.values() for p in own}
+    if len(asked) != sum(len(own) for own in at_step.values()):
+        raise Refusal("one instant is a stencil point at two steps")
+    digest = grid.epoch_set_digest([p.epoch() for p in sorted(asked.values(), key=lambda p: p.jd_tdb)])
+    print(f"{len(found)} lattice instants, {len(step_of)} bodies, {len(asked)} stencil instants (set {digest[:16]}), "
+          f"{sum(len(own) for own in points.values())} states, {len(requests)} requests; reading {args.reading}; steps "
+          + ", ".join(f"{body} 2^-{n}" for body, n in step_of.items()) + f" day; as {USER_AGENT}", flush=True)
     if args.plan_only:
         return 0
     values_path, record_path = args.out / VALUES_PATH, args.out / ACQUISITION_PATH
     for path in (values_path, record_path):
         if path.exists():
             raise Refusal(f"{path} exists; a record is never overwritten")
-    answered, version = read(requests, cache=args.cache, digest=digest, from_cache=args.from_cache, exponent=exponent)
+    answered, version = read(requests, cache=args.cache, from_cache=args.from_cache)
+    in_words = in_each_step if by_body else (lambda words: in_step(words, exponents[0]))
+    files = [{"sha256": sha256, "count": len(given[n]), "produced_by": produced_by, "conversion": conversion}
+             for n, sha256, produced_by, conversion in zip(exponents, *tt_options[1:])] if given else []
+    finer = [FINER_ECHO] if max(exponents) > ECHO_EXPONENT else []
+    if by_body and finer and min(exponents) <= ECHO_EXPONENT:
+        finer = ["Of the bodies whose step is finer than 2^-8 day: " + FINER_ECHO]
     kind = "cache_read" if args.from_cache else "live_request"
     first = answered[0][2]
     section = f"state_{grid.CORRECTION_SLUGS[CORRECTION]}"
     header = Header(
         fixture_kind="numeric_pin", reference="R1", generator=generator, generated=today(),
-        title="Mercury's apparent geocentric ICRF state at the two stencil points around each lattice instant",
+        title=("Each body's apparent geocentric ICRF state at its own two stencil points around each lattice instant"
+               if by_body else
+               "Mercury's apparent geocentric ICRF state at the two stencil points around each lattice instant"),
         oracle={
             "publisher": "JPL Solar System Dynamics", "service": "Horizons", "endpoint": service.ENDPOINT,
             "user_agent": USER_AGENT, "interface": {"source": grid.EXPECTED_INTERFACE_SOURCE, "version": version},
@@ -452,16 +508,21 @@ def main(argv: list[str] | None = None) -> int:
         request={
             "endpoint": service.ENDPOINT, "user_agent": USER_AGENT,
             "common_query": [{"parameter": k, "value": v} for k, v in sorted(grid.COMMON_QUERY.items())],
-            "center": {"command": CENTER, **grid.CENTERS[CENTER]}, "targets": [dict(TARGET)],
+            "center": {"command": CENTER, **grid.CENTERS[CENTER]}, "targets": [dict(BODIES[body]) for body in step_of],
             "corrections": [{"vec_corr": CORRECTION, "documented_as": grid.CORRECTIONS[CORRECTION]}],
             "lattice": {"sha256": args.lattice_sha256, "count": len(found),
                         "set_sha256": grid.epoch_set_digest([grid.Epoch(jd_tdb=p.jd, reasons=[]) for p in found])},
-            "reading": {"token": args.reading, "words": in_step(READINGS[args.reading]["words"], exponent),
-                        **({"time_argument_file": {"sha256": args.tt_parts_sha256, "count": len(given),
-                                                   "produced_by": args.tt_parts_produced_by,
-                                                   "conversion": args.tt_parts_conversion}} if given else {})},
-            "stencil": {"rule": in_step(STENCIL_RULE, exponent), **patterned("step_days", 2.0 ** -exponent)},
-            "instants": {"count": len(points), "set_sha256": digest, "chunk_size": STEP_EXPONENTS[exponent]},
+            "reading": {"token": args.reading, "words": in_words(READINGS[args.reading]["words"]),
+                        **({} if not files else {"time_argument_file": files[0]} if not by_body else
+                           {"time_argument_files": [{**patterned("step_days", 2.0 ** -n), **entry}
+                                                    for n, entry in zip(exponents, files)]})},
+            "stencil": {"rule": in_words(STENCIL_RULE),
+                        **({"by_body": [{"target": body, **patterned("step_days", 2.0 ** -n),
+                                         "instants": len(points[body]),
+                                         "set_sha256": grid.epoch_set_digest([p.epoch() for p in points[body]])}
+                                        for body, n in step_of.items()]} if by_body else
+                           patterned("step_days", 2.0 ** -exponents[0]))},
+            "instants": {"count": len(asked), "set_sha256": digest, "chunk_size": requests[0]["size"]},
             "queries": [{"request_id": r["request_id"], "query": [{"parameter": k, "value": v}
                                                                   for k, v in sorted(r["query"].items())],
                          "resource_sha256": g.resource_sha256} for r, g, _s in answered],
@@ -482,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
                  "host": host_record()},
         notes=["⛔ No rate is formed here: the rows are states at stencil instants.",
                "⛔ No conversion between time scales is made here; the reading named relates the parts to the instant.",
-               *([FINER_ECHO] if exponent > ECHO_EXPONENT else []),
+               *finer,
                service.REPRODUCIBILITY_CONDITION, service.ACQUISITION_LIMIT],
     )
     written = write_jsonl(values_path, header, rows(answered, points))

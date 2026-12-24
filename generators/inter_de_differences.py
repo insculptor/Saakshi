@@ -13,6 +13,8 @@ as the row's ``value`` and ``value_bits``.
   are.
 * ⭐ **Where both parts hold an instant, both rows are written.** Neither part is chosen here; a reader that needs
   one names its own rule.
+* ⭐ **Which bodies at which instants** may be a file's to say (``--elements``, by its digest): a row is then written for
+  each (instant, body) that file has a row of, and for no other. Without it, every body at every instant of the grid.
 * ⭐ **The minuend and the subtrahend are the source's own kernels**, as its header names them: the minuend's fit is
   read from the two parts' entries (refused unless they name one fit), the subtrahend's dataset, digest and data
   profile from the short-span kernel's entry.
@@ -21,6 +23,7 @@ as the row's ``value`` and ``value_bits``.
 
 Usage:
     python generators/inter_de_differences.py --grid FILE --grid-sha256 HEX --targets 10,301,... --out DIR
+        [--elements FILE --elements-sha256 HEX]
 """
 
 from __future__ import annotations
@@ -109,7 +112,31 @@ def check_pairs(values: Any, patterns: Any, *, where: str) -> None:
             raise Refusal(f"{where}: a value and its pattern are different numbers")
 
 
-def flat_rows(rows: list[dict[str, Any]], targets: tuple[int, ...]) -> Iterator[dict[str, Any]]:
+def read_elements(path: Path, expected_sha256: str, targets: tuple[int, ...]) -> set[tuple[str, int]]:
+    """The (instant, body) pairs a values file has rows of, ⛔ refused unless its digest is the one named, no pair is
+    there twice, and its bodies are the ones asked for."""
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_sha256:
+        raise Refusal(f"the elements file's sha256 is {actual}, not {expected_sha256}")
+    found: set[tuple[str, int]] = set()
+    for number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+        row = json.loads(line)
+        if row.get("record") != "row":
+            continue
+        pair = (row.get("jd_tdb_bits"), row.get("target"))
+        if not isinstance(pair[0], str) or type(pair[1]) is not int:
+            raise Refusal(f"elements line {number}: no instant and body")
+        if pair in found:
+            raise Refusal(f"elements line {number}: a second row for one instant and body")
+        found.add(pair)
+    if {target for _, target in found} != set(targets):
+        raise Refusal(f"the elements file's bodies are {sorted({t for _, t in found})}, not {sorted(targets)}")
+    return found
+
+
+def flat_rows(rows: list[dict[str, Any]], targets: tuple[int, ...], elements: set[tuple[str, int]] | None = None
+              ) -> Iterator[dict[str, Any]]:
     """One row per (difference, instant, body), in the source's order; ⛔ every value its source's, bit for bit."""
     covered: dict[tuple[str, int], int] = {}
     instants: set[str] = set()
@@ -118,6 +145,8 @@ def flat_rows(rows: list[dict[str, Any]], targets: tuple[int, ...]) -> Iterator[
             continue
         instants.add(row["jd_tdb_bits"])
         if row.get("centre") != CENTRE or row.get("section") != SOURCE_SECTION or row.get("target") not in targets:
+            continue
+        if elements is not None and (row["jd_tdb_bits"], row["target"]) not in elements:
             continue
         where = f"grid line {number}"
         if row.get("unit") != UNIT:
@@ -136,7 +165,11 @@ def flat_rows(rows: list[dict[str, Any]], targets: tuple[int, ...]) -> Iterator[
                    "centre": row["centre"], "unit": UNIT, "value": list(difference["values"]),
                    "value_bits": list(difference["values_bits"])}
     # ⛔ Every body asked for, at every instant of the grid, carries at least one of the two differences.
-    absent = [(jd, t) for jd in sorted(instants) for t in targets if (jd, t) not in covered]
+    # ⭐ With a file of elements: every one of its pairs, and no instant of the grid that none of them names.
+    asked = [(jd, t) for jd in sorted(instants) for t in targets] if elements is None else sorted(elements)
+    if elements is not None and instants != {jd for jd, _ in elements}:
+        raise Refusal("the grid's instants are not the elements file's")
+    absent = [pair for pair in asked if pair not in covered]
     if absent:
         raise Refusal(f"{len(absent)} (instant, body) pairs carry neither difference, first {absent[0]}")
 
@@ -146,8 +179,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--grid", required=True, type=Path, help="the geocentric grid the differences are read from")
     parser.add_argument("--grid-sha256", required=True)
     parser.add_argument("--targets", required=True, help="the bodies, as NAIF integers separated by commas")
+    parser.add_argument("--elements", type=Path, help="a values file whose rows name the (instant, body) pairs")
+    parser.add_argument("--elements-sha256")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if (args.elements is None) != (args.elements_sha256 is None):
+        raise Refusal("--elements and --elements-sha256 go together")
 
     try:
         targets = tuple(int(t) for t in args.targets.split(","))
@@ -162,7 +199,8 @@ def main(argv: list[str] | None = None) -> int:
         raise Refusal(f"{out} exists; a record is never overwritten")
     header_in, rows_in = read_source(args.grid, args.grid_sha256)
     minuend_fit, subtrahend = kernel_terms(header_in)
-    rows = list(flat_rows(rows_in, targets))
+    elements = (None if args.elements is None else read_elements(args.elements, args.elements_sha256, targets))
+    rows = list(flat_rows(rows_in, targets, elements))
     by_section = {s: sum(1 for r in rows if r["section"] == s) for s in SECTIONS}
     source_oracle = header_in["oracle"]
     header = Header(
@@ -180,7 +218,9 @@ def main(argv: list[str] | None = None) -> int:
         },
         request={
             "what": f"the source's differences {list(SECTIONS)} for every geocentric position row at the bodies "
-                    "listed, one row each, every value relocated unchanged",
+                    "listed" + ("" if elements is None else ", at the instants the elements file has for the body")
+                    + ", one row each, every value relocated unchanged",
+            **({} if elements is None else {"elements": {"sha256": args.elements_sha256, "count": len(elements)}}),
             "source": {"file": args.grid.name, "sha256": args.grid_sha256},
             "targets": list(targets),
             "centre": CENTRE,

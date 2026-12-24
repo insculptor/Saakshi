@@ -366,3 +366,55 @@ def test_a_short_run_writes_three_changes_per_element_and_keeps_the_own_system_r
         if row["target"] == 299:
             assert states[2] == "not_applicable_own_system"
         assert all(math.isfinite(v) for v in row["value"]) and any(v != 0.0 for v in row["value"])
+
+
+# --------------------------------------------------------------------------------------
+# Each target at its own two instants around every lattice instant
+# --------------------------------------------------------------------------------------
+
+
+def _stencil_file(tmp_path, mutate=None, lattice=(2451545.0, 2460000.5)):
+    rows = [{"record": "row", "section": "state_lt_s", "target": t, "jd_tdb": tk + sign * h,
+             "jd_tdb_bits": bits(tk + sign * h), "lattice_jd_tdb_bits": bits(tk), "stencil": side}
+            for t, h in ((10, 2.0 ** -13), (301, 2.0 ** -8), (4, 2.0 ** -13)) for tk in lattice
+            for side, sign in (("minus", -1), ("plus", 1))]
+    if mutate:
+        mutate(rows)
+    path = tmp_path / "stencil.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in [{"record": "header", "reference": "R1", "generator": {}}, *rows]))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_each_target_at_its_own_instants_is_read_only_when_that_is_said(tmp_path):
+    path, digest = _stencil_file(tmp_path)
+    with pytest.raises(d.Refusal, match="target by target"):
+        d.read_elements(path, digest, targets=(10, 301, 4))
+    elements, ids, source = d.read_elements(path, digest, targets=(10, 301, 4), by_body=True)
+    assert len(elements) == 12 and [t for t, _ in elements] == [10] * 4 + [301] * 4 + [4] * 4
+    assert source["count"] == len(ids) == 8 and list(ids.values()) == [f"e{k:03d}" for k in range(8)]
+    assert ids[bits(2451545.0 - 2.0 ** -8)] == "e000"
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda rows: rows.pop(), lambda rows: rows.pop(5), _swap_two,
+    lambda rows: rows[4].update(stencil="plus"), lambda rows: rows[4].update(lattice_jd_tdb_bits=bits(1.0)),
+    lambda rows: [r.pop("stencil") for r in rows], lambda rows: rows.extend(rows[:0] + [dict(rows[0], target=9)]),
+])
+def test_a_target_without_both_sides_of_every_lattice_instant_is_refused(tmp_path, mutate):
+    path, digest = _stencil_file(tmp_path, mutate)
+    with pytest.raises(d.Refusal, match="its two instants"):
+        d.read_elements(path, digest, targets=(10, 301, 4), by_body=True)
+
+
+def test_a_run_by_body_writes_each_target_at_its_own_instants(everything, tmp_path):
+    names, kernel = everything
+    values, digest = _stencil_file(tmp_path)
+    d.main(["--kernel", str(kernel), "--gm", names["R7_NAIF_GM"], "--radii", names["R7_NAIF_RADII"], "--instants",
+            str(values), "--instants-sha256", digest, "--sofa-build", names["R7_SOFA_BUILD"], "--sofa-source",
+            names["R7_SOFA_SOURCE"], "--out", str(tmp_path / "out"), "--targets", "10,301,4", "--by-body"])
+    header, *rows = [json.loads(x) for x in (tmp_path / "out" / d.VALUES_PATH).read_text().splitlines()]
+    want = {(r["target"], r["jd_tdb_bits"]) for r in map(json.loads, values.read_text().splitlines()[1:])}
+    for section in d.SECTIONS:
+        assert {(r["target"], r["jd_tdb_bits"]) for r in rows if r["section"] == section} == want
+    assert header["request"]["instants"]["count"] == 8
+    assert header["request"]["instants"]["by_body"] == [{"target": t, "count": 4} for t in (10, 301, 4)]

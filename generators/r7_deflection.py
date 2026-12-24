@@ -31,7 +31,8 @@ two of those four returned directions:
   a deflector's equatorial radius, between the observer and the target, makes a disc element**: the occulting
   deflector is recorded with its geometry, every other deflector ``not_computed``, and no routine is called for it.
 * ⭐ **The elements are the values file's own**: its ``state_lt_s`` rows, target by target, instants ascending, in the
-  order the file holds them; ``epoch_id`` numbers the instants ascending.
+  order the file holds them; ``epoch_id`` numbers the instants ascending. With ``--by-body`` each target has instants
+  of its own, two around every lattice instant the file names, and the same lattice for all.
 * ⛔ **No direction is written** — no leg's output, no of-date longitude: only the three changes, each element's
   inputs and per-deflector states once (on its ``change_s3_with_s4_w`` row, or on its ``inside_disc`` entry), and
   the constants every element was computed with.
@@ -234,13 +235,14 @@ def change(minuend: Sequence[float], subtrahend: Sequence[float]) -> list[float]
 # ======================================================================================
 
 
-def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
+def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS, by_body: bool = False
                   ) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
     """The values file's ``state_lt_s`` elements ``(target, jd_tdb)`` in its own order, by its digest.
 
     ⛔ Refused unless the file is the one named, every ``jd_tdb`` is its pattern's number, no element repeats, and the
     elements are every target of ``targets`` (default :data:`TARGETS`) at every instant, target by target in that
-    order, instants ascending.
+    order, instants ascending. ⭐ ``by_body``: every target at its own instants instead, target by target in that order,
+    ascending, one ``minus`` and one ``plus`` around each of the lattice instants, which are the same for every target.
     Returns the elements, the ``epoch_id`` of each instant's pattern (``e000`` ... ascending), and the source.
     """
     data = path.read_bytes()
@@ -252,6 +254,7 @@ def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
     if header.get("reference") != "R1":
         raise Refusal("the values file is not a geocentric values file of R1")
     elements: list[tuple[int, float]] = []
+    sides: dict[int, list[tuple[Any, Any]]] = {t: [] for t in targets}
     seen: set[tuple[int, str]] = set()
     for number, line in enumerate(lines[1:], start=2):
         row = json.loads(line)
@@ -266,8 +269,18 @@ def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
             raise Refusal(f"line {number}: the element ({target}, {pattern}) is repeated")
         seen.add((target, pattern))
         elements.append((target, jd))
+        if by_body:
+            sides.setdefault(target, []).append((row.get("lattice_jd_tdb_bits"), row.get("stencil")))
+    if by_body:
+        own = {t: [jd for target, jd in elements if target == t] for t in targets}
+        parents = {parent for found in sides.values() for parent, _ in found}
+        want = sorted((parent, side) for parent in parents if isinstance(parent, str) for side in ("minus", "plus"))
+        if (not want or elements != [(t, jd) for t in targets for jd in sorted(own[t])]
+                or any(sorted(found, key=str) != sorted(want, key=str) for found in sides.values())):
+            raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at its two instants "
+                          "around each lattice instant, target by target in that order, instants ascending")
     instants = sorted({jd for _, jd in elements})
-    if elements != [(t, jd) for t in targets for jd in instants]:
+    if not by_body and elements != [(t, jd) for t in targets for jd in instants]:
         raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at each of its "
                       "instants, target by target in that order, instants ascending")
     epoch_ids = {bits(jd): f"e{k:03d}" for k, jd in enumerate(instants)}
@@ -493,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instants-sha256", required=True)
     parser.add_argument("--targets", default=",".join(str(t) for t in TARGETS),
                         help="the targets the values file holds, in its order: a subsequence of the ten (default all)")
+    parser.add_argument("--by-body", action="store_true",
+                        help="each target has its own two instants around every lattice instant of the values file")
     args = parser.parse_args(argv)
     targets = chosen_targets(args.targets)
     import spiceypy as sp  # noqa: PLC0415
@@ -503,7 +518,8 @@ def main(argv: list[str] | None = None) -> int:
         raise Refusal(f"{args.out / VALUES_PATH} exists; a record is never overwritten")
     pin = verify(args.kernel)
     build = frame.read_build(args.sofa_build, args.sofa_source)
-    element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256, targets=targets)
+    element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256, targets=targets,
+                                                    by_body=args.by_body)
     try:
         consts = constants(args.gm, args.radii, sp)
         elements = geometry(element_keys, args.kernel, consts, sp)
@@ -547,11 +563,13 @@ def main(argv: list[str] | None = None) -> int:
                                 "Astronomical Union Standards of Fundamental Astronomy (http://www.iausofa.org)"),
             "host": host_record(),
         },
-        request={"instants": {"from": source["file_sha256"], "count": source["count"]},
+        request={"instants": {"from": source["file_sha256"], "count": source["count"],
+                              **({"by_body": [{"target": t, "count": sum(1 for x, _ in element_keys if x == t)}
+                                              for t in targets]} if args.by_body else {})},
                  "targets": list(targets), "deflectors": [d["id"] for d in DEFLECTORS],
                  "regenerate": f"{SCRIPT} --kernel <de440s.bsp> --gm <gm_de440.tpc> --radii <pck00011.tpc> "
                                "--instants <geocentric values file> --instants-sha256 <hex> --sofa-build <dir> "
-                               "--sofa-source <dir> --out <dir>"},
+                               "--sofa-source <dir> --out <dir>" + (" --by-body" if args.by_body else "")},
         classification={s: {"class": "reference_only"} for s in SECTIONS},
         section_units={s: {"value": ["none", "none", "none"]} for s in SECTIONS},
         header_members={
