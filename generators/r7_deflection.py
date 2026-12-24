@@ -235,16 +235,19 @@ def change(minuend: Sequence[float], subtrahend: Sequence[float]) -> list[float]
 # ======================================================================================
 
 
-def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS, by_body: bool = False
-                  ) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
+def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS, by_body: bool = False,
+                  own_instants: bool = False) -> tuple[list[tuple[int, float]], dict[str, str], dict[str, Any]]:
     """The values file's ``state_lt_s`` elements ``(target, jd_tdb)`` in its own order, by its digest.
 
     ⛔ Refused unless the file is the one named, every ``jd_tdb`` is its pattern's number, no element repeats, and the
     elements are every target of ``targets`` (default :data:`TARGETS`) at every instant, target by target in that
     order, instants ascending. ⭐ ``by_body``: every target at its own instants instead, target by target in that order,
     ascending, one ``minus`` and one ``plus`` around each of the lattice instants, which are the same for every target.
+    ⭐ ``own_instants``: every target at its own instants, as many as the file has, in the same order.
     Returns the elements, the ``epoch_id`` of each instant's pattern (``e000`` ... ascending), and the source.
     """
+    if by_body and own_instants:
+        raise Refusal("--by-body and --own-instants are two readings of one file; name one")
     data = path.read_bytes()
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
@@ -271,8 +274,11 @@ def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
         elements.append((target, jd))
         if by_body:
             sides.setdefault(target, []).append((row.get("lattice_jd_tdb_bits"), row.get("stencil")))
+    own = {t: [jd for target, jd in elements if target == t] for t in targets}
+    if own_instants and (not all(own.values()) or elements != [(t, jd) for t in targets for jd in sorted(own[t])]):
+        raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at instants of its own, "
+                      "target by target in that order, instants ascending")
     if by_body:
-        own = {t: [jd for target, jd in elements if target == t] for t in targets}
         parents = {parent for found in sides.values() for parent, _ in found}
         want = sorted((parent, side) for parent in parents if isinstance(parent, str) for side in ("minus", "plus"))
         if (not want or elements != [(t, jd) for t in targets for jd in sorted(own[t])]
@@ -280,7 +286,7 @@ def read_elements(path: Path, expected: str, *, targets: Sequence[int] = TARGETS
             raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at its two instants "
                           "around each lattice instant, target by target in that order, instants ascending")
     instants = sorted({jd for _, jd in elements})
-    if not by_body and elements != [(t, jd) for t in targets for jd in instants]:
+    if not (by_body or own_instants) and elements != [(t, jd) for t in targets for jd in instants]:
         raise Refusal(f"the values file's state_lt_s rows are not every target of {list(targets)} at each of its "
                       "instants, target by target in that order, instants ascending")
     epoch_ids = {bits(jd): f"e{k:03d}" for k, jd in enumerate(instants)}
@@ -508,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="the targets the values file holds, in its order: a subsequence of the ten (default all)")
     parser.add_argument("--by-body", action="store_true",
                         help="each target has its own two instants around every lattice instant of the values file")
+    parser.add_argument("--own-instants", action="store_true", help="each target has instants of its own")
     args = parser.parse_args(argv)
     targets = chosen_targets(args.targets)
     import spiceypy as sp  # noqa: PLC0415
@@ -519,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     pin = verify(args.kernel)
     build = frame.read_build(args.sofa_build, args.sofa_source)
     element_keys, epoch_ids, source = read_elements(args.instants, args.instants_sha256, targets=targets,
-                                                    by_body=args.by_body)
+                                                    by_body=args.by_body, own_instants=args.own_instants)
     try:
         consts = constants(args.gm, args.radii, sp)
         elements = geometry(element_keys, args.kernel, consts, sp)
@@ -565,11 +572,11 @@ def main(argv: list[str] | None = None) -> int:
         },
         request={"instants": {"from": source["file_sha256"], "count": source["count"],
                               **({"by_body": [{"target": t, "count": sum(1 for x, _ in element_keys if x == t)}
-                                              for t in targets]} if args.by_body else {})},
+                                              for t in targets]} if args.by_body or args.own_instants else {})},
                  "targets": list(targets), "deflectors": [d["id"] for d in DEFLECTORS],
                  "regenerate": f"{SCRIPT} --kernel <de440s.bsp> --gm <gm_de440.tpc> --radii <pck00011.tpc> "
                                "--instants <geocentric values file> --instants-sha256 <hex> --sofa-build <dir> "
-                               "--sofa-source <dir> --out <dir>" + (" --by-body" if args.by_body else "")},
+                               "--sofa-source <dir> --out <dir>" + (" --by-body" if args.by_body else " --own-instants" if args.own_instants else "")},
         classification={s: {"class": "reference_only"} for s in SECTIONS},
         section_units={s: {"value": ["none", "none", "none"]} for s in SECTIONS},
         header_members={

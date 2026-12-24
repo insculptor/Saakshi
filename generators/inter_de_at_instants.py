@@ -9,11 +9,15 @@ one subtraction per component gives the difference, long-span part minus short-s
   asked of the two, the exact conversion of the instant (⛔ refused unless exact both ways; the step here is 2^-24 s).
 * ⭐ Both parts of the long-span solution are declared as sections, and both files are named; an instant has a row in
   the section of each part that covers it, ⛔ and nothing here chooses between them.
+* ⭐ ``--by-body``: each row's own body at its own instant, in place of the Moon at every instant. ⚠ CSPICE takes one
+  double of seconds past J2000, and an instant far from J2000 need not convert to one exactly: here the nearest double is
+  handed to it, the same one for every file, and jplephem is held to it at that very time. How far the nearest double was,
+  and what the difference would have been by jplephem at the instant itself, are in the header.
 * ⛔ ``reference_only``, no budget row. ⛔ **Recorder, never explainer.**
 
 Usage:
     python generators/inter_de_at_instants.py --long-span DIR --short-span FILE --instants FILE --instants-sha256 HEX
-        --out FILE
+        --out FILE [--by-body]
 """
 
 from __future__ import annotations
@@ -21,7 +25,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -81,6 +87,86 @@ def rows(instants: Sequence[float], read: Mapping[str, Mapping[float, Sequence[f
     return out
 
 
+def elements_of(path: Path, instants: Sequence[float]) -> list[tuple[float, int]]:
+    """The (instant, body) of every row, instants ascending and then bodies in the order of the first rows; ⛔ none twice."""
+    found = [(row["jd_tdb"], row["target"]) for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()[1:])]
+    if any(type(target) is not int or target not in states.NAMES or target == CENTRE for _, target in found):
+        raise Refusal("a row names a body that is not read here")
+    if len(set(found)) != len(found) or {jd for jd, _ in found} != set(instants):
+        raise Refusal("the rows are not one for each instant and body")
+    order = list(dict.fromkeys(target for _, target in found))
+    return sorted(found, key=lambda e: (e[0], order.index(e[1])))
+
+
+def nearest_et(jd: float) -> float:
+    """TDB seconds past J2000, the one double nearest to the Julian date's exact ones."""
+    return float((Fraction(jd) - Fraction(states.J2000)) * 86400)
+
+
+def split_et(et: float) -> tuple[float, float]:
+    """A time in seconds as jplephem takes it: the whole Julian day, exact, and the fraction, rounded once."""
+    exact = Fraction(states.J2000) + Fraction(et) / 86400
+    return float(math.floor(exact)), float(exact - math.floor(exact))
+
+
+def positions_by_body(path: Path, pairs, elements: Sequence[tuple[float, int]], *, where: str
+                      ) -> dict[tuple[float, int], tuple[tuple[float, ...], tuple[float, ...]]]:
+    """At each element that the file covers: CSPICE's position at the nearest double of seconds, held to jplephem's at
+    that time, and jplephem's at the instant itself."""
+    import numpy as np  # noqa: PLC0415
+    import spiceypy as sp  # noqa: PLC0415
+    from jplephem.spk import SPK  # noqa: PLC0415
+
+    parent, out = states.parents(pairs), {}
+    sp.kclear()
+    sp.furnsh(str(path))
+    spk = SPK.open(str(path))
+    try:
+        if sp.ktotal("ALL") != 1:
+            raise Refusal(f"the CSPICE pool holds {sp.ktotal('ALL')} files, not one")
+        for jd, target in elements:
+            added, subtracted = states.legs(parent, target, CENTRE)
+            if not states.covering(pairs, [*added, *subtracted], jd):
+                continue
+
+            def second(day: float, fraction: float) -> tuple[float, ...]:
+                total = np.zeros(6)
+                for sign, group in ((1.0, added), (-1.0, subtracted)):
+                    for body, centre in group:
+                        position, velocity = spk[centre, body].compute_and_differentiate(day, fraction)
+                        total += sign * np.concatenate([position, velocity / states.SECONDS_PER_DAY])
+                return tuple(float(v) for v in total)
+
+            et = nearest_et(jd)
+            state = tuple(float(v) for v in sp.spkgeo(target, et, "J2000", CENTRE)[0])
+            states.reader_deltas(state, second(*split_et(et)), where=f"{where} {target} JD {jd!r}")
+            out[jd, target] = state[:3], second(*states.split_jd(jd))[:3]
+    finally:
+        spk.close()
+        sp.kclear()
+    return out
+
+
+def rows_by_body(elements: Sequence[tuple[float, int]], read) -> tuple[list[dict[str, Any]], float]:
+    """The rows, and the largest component by which jplephem's difference at the instant itself is not the one written."""
+    ids = {jd: f"e{k:03d}" for k, jd in enumerate(sorted({jd for jd, _ in elements}))}
+    out, largest = [], 0.0
+    for section, part in zip(SECTIONS, PARTS):
+        for element in elements:
+            if element in read[part]:
+                jd, target = element
+                value, other = ([a - b for a, b in zip(read[part][element][k], read[SUBTRAHEND][element][k], strict=True)]
+                                for k in (0, 1))
+                largest = max(largest, *(abs(a - b) for a, b in zip(value, other)))
+                out.append({"section": section, "epoch_id": ids[jd], **patterned("jd_tdb", jd), "target": target,
+                            "target_name": states.NAMES[target], "centre": CENTRE, "unit": UNIT,
+                            **patterned("value", value)})
+    absent = [e for e in elements if not any(e in read[part] for part in PARTS)]
+    if absent:
+        raise Refusal(f"no part of the long-span solution covers {absent}")
+    return out, largest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--long-span", required=True, type=Path, help="the directory of the long-span solution's parts")
@@ -88,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instants", required=True, type=Path, help="the values file whose instants are taken")
     parser.add_argument("--instants-sha256", required=True)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--by-body", action="store_true", help="each row's own body at its own instant")
     args = parser.parse_args(argv)
     generator = generator_for(HERE / Path(SCRIPT).name)
     print(describe_reserved_names())
@@ -99,15 +186,31 @@ def main(argv: list[str] | None = None) -> int:
     paths = {SUBTRAHEND: args.short_span, **{part: args.long_span / FILES[part][0] for part in PARTS}}
     pins = {key: verify(path, PINS[FILES[key][0]]) for key, path in paths.items()}
     indexed = states.check_structures({key: states.read_layouts(path) for key, path in paths.items()})
-    read = {key: positions(paths[key], indexed[key], instants, where=key) for key in KEYS}
-    if len(read[SUBTRAHEND]) != len(instants):
+    elements = elements_of(args.instants, instants) if args.by_body else [(jd, TARGET) for jd in instants]
+    if args.by_body:
+        read = {key: positions_by_body(paths[key], indexed[key], elements, where=key) for key in KEYS}
+    else:
+        read = {key: positions(paths[key], indexed[key], instants, where=key) for key in KEYS}
+    if len(read[SUBTRAHEND]) != len(elements):
         raise Refusal("the short-span kernel does not cover every instant")
-    found = rows(instants, read)
+    title, target, asked = "the Moon's geocentric position", {"target": TARGET}, {}
+    if args.by_body:
+        found, largest = rows_by_body(elements, read)
+        targets = sorted({t for _, t in elements}, key=list(states.NAMES).index)
+        title, target = "each body's geocentric position", {"targets": targets}
+        off = [abs(Fraction(nearest_et(jd)) - (Fraction(jd) - Fraction(states.J2000)) * 86400) for jd, _ in elements]
+        asked = {"by_body": [{"target": t, "count": sum(x == t for _, x in elements)} for t in targets],
+                 "seconds_past_j2000": {
+                     "rule": "the double nearest to the instant's exact seconds, the same one for every file",
+                     "exact_at": sum(not x for x in off), **patterned("farthest_s", float(max(off))),
+                     **patterned("jplephem_at_the_instant_differs_at_most_km", largest)}}
+    else:
+        found = rows(instants, read)
     import spiceypy  # noqa: PLC0415
 
     header = Header(
         fixture_kind="numeric_pin", reference="R2", generator=generator, generated=today(),
-        title="One long-span solution's two parts minus the short-span kernel: the Moon's geocentric position",
+        title="One long-span solution's two parts minus the short-span kernel: " + title,
         oracle={
             "implementation": "CSPICE", "toolkit_version": spiceypy.tkvrsn("TOOLKIT"),
             "called_via": {"binding": "spiceypy", "version": libraries["spiceypy"]},
@@ -125,10 +228,10 @@ def main(argv: list[str] | None = None) -> int:
                            "profile": pins[SUBTRAHEND].profile},
         },
         request={"instants": {"rule": "the distinct TDB instants of the values file named, by its digest",
-                              "file_sha256": args.instants_sha256, "produced_by": source, "count": len(instants)},
-                 "target": TARGET, "centre": CENTRE,
+                              "file_sha256": args.instants_sha256, "produced_by": source, "count": len(instants), **asked},
+                 **target, "centre": CENTRE,
                  "regenerate": f"{SCRIPT} --long-span <dir> --short-span <de440s.bsp> --instants <file> "
-                               "--instants-sha256 <hex> --out <file>"},
+                               "--instants-sha256 <hex> --out <file>" + (" --by-body" if args.by_body else "")},
         classification={s: {"class": "reference_only"} for s in SECTIONS},
         section_units={s: {"value": [UNIT] * 3} for s in SECTIONS},
         row_schema={"section": " | ".join(SECTIONS) + ": which part, minus the short-span kernel",

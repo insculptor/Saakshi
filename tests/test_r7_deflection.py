@@ -418,3 +418,49 @@ def test_a_run_by_body_writes_each_target_at_its_own_instants(everything, tmp_pa
         assert {(r["target"], r["jd_tdb_bits"]) for r in rows if r["section"] == section} == want
     assert header["request"]["instants"]["count"] == 8
     assert header["request"]["instants"]["by_body"] == [{"target": t, "count": 4} for t in (10, 301, 4)]
+
+
+# --------------------------------------------------------------------------------------
+# Each target at instants of its own
+# --------------------------------------------------------------------------------------
+
+
+def _own_file(tmp_path, asked=((10, 2451545.1), (10, 2460000.3), (301, 2451545.7), (4, 2440000.9))):
+    path = tmp_path / "own.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in [{"record": "header", "reference": "R1", "generator": {}}, *(
+        {"record": "row", "section": "state_lt_s", "target": t, "jd_tdb": jd, "jd_tdb_bits": bits(jd)} for t, jd in asked)]))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_instants_of_its_own_are_read_only_when_that_is_said_and_in_order(tmp_path):
+    path, digest = _own_file(tmp_path)
+    for how in ({}, {"by_body": True}):
+        with pytest.raises(d.Refusal):
+            d.read_elements(path, digest, targets=(10, 301, 4), **how)
+    elements, ids, source = d.read_elements(path, digest, targets=(10, 301, 4), own_instants=True)
+    assert elements == [(10, 2451545.1), (10, 2460000.3), (301, 2451545.7), (4, 2440000.9)]
+    assert source["count"] == 4 and ids[bits(2440000.9)] == "e000"
+    with pytest.raises(d.Refusal, match="name one"):
+        d.read_elements(path, digest, targets=(10, 301, 4), own_instants=True, by_body=True)
+    with pytest.raises(d.Refusal, match="instants of its own"):  # a target without one
+        d.read_elements(path, digest, targets=(10, 301, 199, 4), own_instants=True)
+    path, digest = _own_file(tmp_path, ((10, 2460000.3), (10, 2451545.1)))
+    with pytest.raises(d.Refusal, match="instants of its own"):
+        d.read_elements(path, digest, targets=(10,), own_instants=True)
+
+
+def test_a_run_at_own_instants_has_the_values_of_a_run_at_all_of_them(everything, tmp_path):
+    names, kernel = everything
+    fixed = ["--kernel", str(kernel), "--gm", names["R7_NAIF_GM"], "--radii", names["R7_NAIF_RADII"], "--sofa-build",
+             names["R7_SOFA_BUILD"], "--sofa-source", names["R7_SOFA_SOURCE"]]
+    own, digest = _own_file(tmp_path)
+    d.main([*fixed, "--instants", str(own), "--instants-sha256", digest, "--out", str(tmp_path / "own"), "--targets",
+            "10,301,4", "--own-instants"])
+    every, digest = _values_file(tmp_path, [2440000.9, 2451545.1, 2451545.7, 2460000.3])
+    d.main([*fixed, "--instants", str(every), "--instants-sha256", digest, "--out", str(tmp_path / "all")])
+    read = [[json.loads(x) for x in (tmp_path / n / d.VALUES_PATH).read_text().splitlines()] for n in ("own", "all")]
+    whole = {(r["section"], r["target"], r["jd_tdb_bits"]): r for r in read[1][1:]}
+    assert read[0][0]["request"]["instants"]["by_body"] == [{"target": 10, "count": 2}, {"target": 301, "count": 1},
+                                                            {"target": 4, "count": 1}]
+    assert len(read[0]) - 1 + 3 * len(read[0][0]["inside_disc"]) == 12
+    assert all(whole[r["section"], r["target"], r["jd_tdb_bits"]] == r for r in read[0][1:])
